@@ -1,2 +1,3 @@
 BiocBaseUtils
 S4Vectors
+VariantAnnotation
