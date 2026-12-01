@@ -1,0 +1,90 @@
+# Build a package's Linux binaries inside bioconductor/bioconductor_docker, the way
+# Bioconductor's container-binaries repository is built, as one Actions job per arch.
+# Reusable: call it after rubuild.yml in the same run, since it installs that run's
+# source tarball (artifact package-source) instead of rebuilding it.
+name: Docker binaries
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: bioconductor/bioconductor_docker tag (devel, RELEASE_3_24, ...)
+        type: string
+        default: devel
+
+jobs:
+  docker:
+    name: bioconductor_docker:${{ inputs.tag }} ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # ponytail: both arches even for pure-R packages; rubuild doesn't expose NEEDS_COMPILATION.
+        arch: [x86_64, arm64]
+    runs-on: ubuntu-26.04${{ matrix.arch == 'arm64' && '-arm' || '' }}
+    timeout-minutes: 150
+    container: bioconductor/bioconductor_docker:${{ inputs.tag }}
+    defaults:
+      run:
+        shell: bash  # explicit, for pipefail: the default shell has none
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: package-source
+
+      - name: Install dependencies
+        id: deps
+        # The amd64 image takes dependencies from the container-binaries repository built from
+        # this same image. The arm64 image turns that repository off (it has no arm64 builds),
+        # so dependencies compile from source there.
+        # ponytail: slow arm64 deps; this repo's own arm64 binaries could serve them.
+        run: |
+          FILE=$(ls *.tar.gz)
+          echo "FILE=$FILE" >> "$GITHUB_ENV"
+          echo "PACKAGE=${FILE%%_*}" >> "$GITHUB_ENV"
+          echo "r=$( [ "$R_VERSION" = devel ] && echo devel || echo release )" >> "$GITHUB_OUTPUT"
+          Rscript - "$FILE" <<'EOF'
+          f <- commandArgs(TRUE)
+          pkg <- sub("_.*", "", f)
+          untar(f, files = file.path(pkg, "DESCRIPTION"))
+          d <- read.dcf(file.path(pkg, "DESCRIPTION"))
+          fields <- intersect(c("Depends", "Imports", "LinkingTo"), colnames(d))
+          deps <- trimws(sub("\\(.*", "", unlist(strsplit(d[, fields], ","))))
+          deps <- setdiff(deps[nzchar(deps)], c("R", rownames(installed.packages())))
+          if (length(deps)) BiocManager::install(deps, update = FALSE, ask = FALSE)
+          EOF
+
+      - name: Build binary
+        run: R CMD INSTALL --build "$FILE" 2>&1 | tee build.log
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: package-docker-${{ inputs.tag }}-${{ matrix.arch }}
+          path: |
+            *_R_*.tar.gz
+            build.log
+
+      # Experiment: does r-universe's Linux binary from this run load in this image? If it
+      # always does, the container-binaries build is redundant with r-universe's.
+      - name: Fetch r-universe's Linux binary
+        # pattern, not name: pure-R packages have no arm64 build on r-universe, and a
+        # pattern matching nothing is not an error.
+        uses: actions/download-artifact@v8
+        with:
+          pattern: package-linux-${{ steps.deps.outputs.r }}-${{ matrix.arch }}
+          path: r-universe
+          merge-multiple: true
+      - name: Load r-universe's binary in this image
+        if: hashFiles('r-universe/*.tar.gz') != ''
+        continue-on-error: true
+        id: load
+        run: |
+          mkdir -p ru-lib
+          R CMD INSTALL -l ru-lib r-universe/*.tar.gz
+          Rscript -e "library('$PACKAGE', lib.loc = 'ru-lib')"
+      - name: Summary
+        if: always()
+        run: |
+          echo "### bioconductor_docker:${{ inputs.tag }} ${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"
+          ls *_R_*.tar.gz >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "no binary" >> "$GITHUB_STEP_SUMMARY"
+          echo "r-universe ${{ steps.deps.outputs.r }} binary loads here: ${{ steps.load.outcome || 'no binary' }}" >> "$GITHUB_STEP_SUMMARY"
