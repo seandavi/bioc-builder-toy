@@ -17,7 +17,7 @@ on:
         description: Package subdirectory, if any
         default: ''
       skip:
-        description: Platforms to skip, e.g. "macos windows wasm"
+        description: Platforms to skip, e.g. "macos windows wasm docker"
         default: ''
       run_id:
         description: Caller's correlation id, shown in the run name
@@ -35,8 +35,18 @@ jobs:
       universe: bioc              # dependencies come from bioc.r-universe.dev
       organization: bioconductor  # adds the BiocCheck job; no extra repos
 
-  summary:
+  docker:
+    # ponytail: waits for every rubuild platform, since a caller can't need one job of a
+    # reusable workflow; split rubuild's source job out if the wait matters.
     needs: build
+    if: ${{ !cancelled() && needs.build.outputs.package && !contains(inputs.skip, 'docker') }}
+    uses: ./.github/workflows/docker.yml
+    with:
+      # Bioconductor branch names are the image tags; anything else (a sha) builds on devel.
+      tag: ${{ startsWith(inputs.ref, 'RELEASE_') && inputs.ref || 'devel' }}
+
+  summary:
+    needs: [build, docker]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -45,13 +55,14 @@ jobs:
           PACKAGE: ${{ needs.build.outputs.package }}
           VERSION: ${{ needs.build.outputs.version }}
           RESULT: ${{ needs.build.result }}
+          DOCKER: ${{ needs.docker.result }}
         run: |
           jq -n --arg repository '${{ inputs.repository }}' --arg ref '${{ inputs.ref }}' \
                 --arg run_id '${{ inputs.run_id }}' --arg package "$PACKAGE" \
-                --arg version "$VERSION" --arg result "$RESULT" \
+                --arg version "$VERSION" --arg result "$RESULT" --arg docker "$DOCKER" \
                 '$ARGS.named' > result.json
           cat result.json
-          echo "### $PACKAGE $VERSION: $RESULT" >> "$GITHUB_STEP_SUMMARY"
+          echo "### $PACKAGE $VERSION: $RESULT (docker: $DOCKER)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: result

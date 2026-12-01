@@ -8,6 +8,13 @@ One dispatch runs the r-universe matrix, minus R-oldrel: source package and vign
 R CMD check and binaries on Linux, Windows and macOS, WebAssembly, and BiocCheck.
 Results stay as run artifacts (`package-*`, `bioc-checks`, `result`).
 
+After that, `docker.yml` builds the same source tarball into Linux binaries inside
+`bioconductor/bioconductor_docker` (x86_64 and arm64; the image tag is the `ref` when it is a
+`RELEASE_3_xx` branch, otherwise `devel`), as artifacts `package-docker-<tag>-<arch>`. These
+are what Bioconductor's container-binaries repository serves. Each job also tries loading
+r-universe's Linux binary from the same run in that image and reports the result in the run
+summary. Skip it with `docker` in `skip`.
+
 ```sh
 just build https://git.bioconductor.org/packages/BiocBaseUtils   # one package, devel
 just build https://github.com/you/pkg main "macos windows wasm"   # GitHub repo, Linux only
