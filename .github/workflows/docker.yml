@@ -11,6 +11,10 @@ on:
         description: bioconductor/bioconductor_docker tag (devel, RELEASE_3_24, ...)
         type: string
         default: devel
+      universe:
+        description: r-universe the dependency sources come from (bioc is devel, bioc-release is release)
+        type: string
+        default: bioc
 
 jobs:
   docker:
@@ -33,10 +37,13 @@ jobs:
 
       - name: Install dependencies
         id: deps
-        # The amd64 image takes dependencies from the container-binaries repository built from
-        # this same image. The arm64 image turns that repository off (it has no arm64 builds),
-        # so dependencies compile from source there.
-        # ponytail: slow arm64 deps; this repo's own arm64 binaries could serve them.
+        # Dependencies compile from source in this image, taken first from the same universe
+        # the r-universe build used: early in a cycle the Bioconductor devel repository lacks
+        # much of the release (3.25 lacked Rsamtools, rtracklayer, BSgenome). Same Bioconductor
+        # version either way. r-universe's src/contrib serves sources to any client.
+        # ponytail: every run recompiles all deps; a binary repo of this repo's own builds would fix that.
+        env:
+          BIOCMANAGER_SITE_REPOSITORY: https://${{ inputs.universe }}.r-universe.dev
         run: |
           FILE=$(ls *.tar.gz)
           echo "FILE=$FILE" >> "$GITHUB_ENV"

@@ -44,6 +44,7 @@ jobs:
     with:
       # Bioconductor branch names are the image tags; anything else (a sha) builds on devel.
       tag: ${{ startsWith(inputs.ref, 'RELEASE_') && inputs.ref || 'devel' }}
+      universe: bioc  # keep in step with the build job's universe
 
   summary:
     needs: [build, docker]
