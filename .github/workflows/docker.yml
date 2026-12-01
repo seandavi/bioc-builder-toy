@@ -67,14 +67,15 @@ jobs:
       # Experiment: does r-universe's Linux binary from this run load in this image? If it
       # always does, the container-binaries build is redundant with r-universe's.
       - name: Fetch r-universe's Linux binary
-        id: ru
-        continue-on-error: true  # pure-R packages have no arm64 build on r-universe
+        # pattern, not name: pure-R packages have no arm64 build on r-universe, and a
+        # pattern matching nothing is not an error.
         uses: actions/download-artifact@v8
         with:
-          name: package-linux-${{ steps.deps.outputs.r }}-${{ matrix.arch }}
+          pattern: package-linux-${{ steps.deps.outputs.r }}-${{ matrix.arch }}
           path: r-universe
+          merge-multiple: true
       - name: Load r-universe's binary in this image
-        if: steps.ru.outcome == 'success'
+        if: hashFiles('r-universe/*.tar.gz') != ''
         continue-on-error: true
         id: load
         run: |

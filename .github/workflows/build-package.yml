@@ -63,7 +63,7 @@ jobs:
                 '$ARGS.named' > result.json
           cat result.json
           echo "### $PACKAGE $VERSION: $RESULT (docker: $DOCKER)" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: result
           path: result.json
