@@ -23,6 +23,15 @@ just build-all                                                    # every line i
 just runs; just fetch <run-id>
 ```
 
+Dispatching needs write access to the repository. Otherwise fork it, enable the fork's
+workflows in its Actions tab, and point `gh` at the fork with
+`gh repo set-default <you>/bioc-builder-toy`.
+
+[`just`](https://github.com/casey/just) is optional: each recipe is one `gh` command, e.g.
+`gh workflow run build-package.yml -f repository=<url> -f ref=<branch|sha>`. The workflow
+also takes `subdir`, `skip`, `universe`, `branch` (the upstream branch when `ref` is a sha)
+and `run_id` (shown in the run name).
+
 Dependencies come from the r-universe that matches the branch: `bioc-release.r-universe.dev`
 (`universe: bioc-release`) when `ref` (or `branch`, for a sha) is a `RELEASE_3_xx` branch,
 otherwise `bioc.r-universe.dev` (`universe: bioc`, devel). The Docker job takes dependency
