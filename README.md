@@ -17,11 +17,17 @@ summary. Skip it with `docker` in `skip`.
 
 ```sh
 just build https://git.bioconductor.org/packages/BiocBaseUtils   # one package, devel
+just build https://git.bioconductor.org/packages/BiocBaseUtils RELEASE_3_24  # release
 just build https://github.com/you/pkg main "macos windows wasm"   # GitHub repo, Linux only
 just build-all                                                    # every line in packages.txt
 just runs; just fetch <run-id>
 ```
 
-Dependencies still come from `bioc.r-universe.dev` (`universe: bioc`), and
+Dependencies come from the r-universe that matches the branch: `bioc-release.r-universe.dev`
+(`universe: bioc-release`) when `ref` (or `branch`, for a sha) is a `RELEASE_3_xx` branch,
+otherwise `bioc.r-universe.dev` (`universe: bioc`, devel). The Docker job takes dependency
+sources from the same universe. To use another universe, dispatch with
+`gh workflow run build-package.yml ... -f universe=<name>`.
+
 `build.yml` is vendored as `.github/workflows/rubuild.yml` (pinned upstream commit, one
 local change: no oldrel builds). Resync it deliberately.
