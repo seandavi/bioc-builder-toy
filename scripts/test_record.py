@@ -61,6 +61,9 @@ assert linux["config"] == "linux-release-x86_64" and linux["arch"] == "x86_64" a
 assert docker["config"] == "docker-devel-arm64" and docker["arch"] == "arm64" and docker["distro"] == "noble"
 assert docker["image"] == "img@sha256:d" and docker["job_id"] == 4
 assert all(b["source_sha256"] == r["tarball"]["sha256"] for b in r["binaries"])
+src_job, linux_job, docker_job = r["jobs"][1:4]
+assert src_job["artifact"]["sha256"] == r["tarball"]["sha256"] and src_job["artifact"]["file"] == "demo_1.2.3.tar.gz"
+assert linux_job["artifact"]["sha256"] == linux["sha256"] and docker_job["artifact"]["sha256"] == docker["sha256"]
 
 with tempfile.TemporaryDirectory() as adir:
     failed = record({**CTX, "package": "demo"}, JOBS[:2], [], adir)

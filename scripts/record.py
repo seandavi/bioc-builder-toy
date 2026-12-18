@@ -67,7 +67,10 @@ def record(ctx, jobs, artifacts, adir):
             "runner": j.get("runner_name"), "labels": j.get("labels"),
             # null when the job has no Conclude step (resolve): recorded, never guessed
             "config": c and c["config"], "r_version": c and c["r"] or None, "verdict": c and c["verdict"],
-            "artifact": a and {"id": a["id"], "name": a["name"], "digest": a.get("digest")},
+            # digest is GitHub's, of the zip; file and sha256 (of the package file) are filled below,
+            # and stay null for an artifact with no package file (bioc-checks)
+            "artifact": a and {"id": a["id"], "name": a["name"], "digest": a.get("digest"),
+                               "file": None, "sha256": None},
         })
     by_artifact = {j["artifact"]["name"]: j for j in out_jobs if j["artifact"]}
 
@@ -78,6 +81,8 @@ def record(ctx, jobs, artifacts, adir):
         if not pd.get("FILE") or not f.is_file():
             continue
         facts = {**file_facts(f), "artifact": d.name}
+        if d.name in by_artifact:  # #288: a job's artifact names the package file in it, with sha256
+            by_artifact[d.name]["artifact"].update(file=facts["file"], sha256=facts["sha256"])
         if pd.get("TARGET") == "source":
             tarball = facts
             continue
