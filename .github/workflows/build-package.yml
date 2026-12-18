@@ -40,6 +40,8 @@ jobs:
       branch: ${{ steps.r.outputs.branch }}
       universe: ${{ steps.r.outputs.universe }}
       variables: ${{ steps.r.outputs.variables }}
+      tag: ${{ steps.r.outputs.tag }}
+      images: ${{ steps.image.outputs.images }}
     steps:
       - id: r
         env:
@@ -50,16 +52,32 @@ jobs:
         run: |
           if line=$(git ls-remote --exit-code "$REPOSITORY" "refs/heads/$REF"); then
             sha=$(cut -f1 <<< "$line" | head -1) branch=$REF
+          elif [[ $REF =~ ^[0-9a-f]{40}$ ]]; then
+            sha=$REF branch=$BRANCH  # a commit; the record's commit is always a full sha
           else
-            sha=$REF branch=$BRANCH  # not a branch name: treat ref as a commit, as before
+            echo "::error::$REF is neither a branch of $REPOSITORY nor a full commit sha"; exit 1
           fi
           [[ $branch == RELEASE_* ]] && default=bioc-release || default=bioc
+          # Bioconductor branch names are the image tags; anything else (a sha) builds on devel.
+          [[ $branch == RELEASE_* ]] && tag=$branch || tag=devel
           {
             echo "sha=$sha"
             echo "branch=$branch"
+            echo "tag=$tag"
             echo "universe=${UNIVERSE:-$default}"
             echo "variables=$(jq -cn --arg branch "$branch" '{branch: $branch}')"
           } | tee -a "$GITHUB_OUTPUT"
+      - id: image
+        # The tag's per-arch digests, so the docker jobs run, and the record names, one exact image.
+        if: ${{ !contains(inputs.skip, 'docker') }}
+        env:
+          TAG: ${{ steps.r.outputs.tag }}
+        run: |
+          repo=bioconductor/bioconductor_docker
+          docker buildx imagetools inspect --raw "$repo:$TAG" | jq -c --arg repo "$repo" '
+            [.manifests[] | select(.platform.os == "linux")
+             | {(if .platform.architecture == "amd64" then "x86_64" else .platform.architecture end):
+                "\($repo)@\(.digest)"}] | add' | sed 's/^/images=/' | tee -a "$GITHUB_OUTPUT"
 
   build:
     needs: resolve
@@ -82,34 +100,68 @@ jobs:
     if: ${{ !cancelled() && needs.build.outputs.package && !contains(inputs.skip, 'docker') }}
     uses: ./.github/workflows/docker.yml
     with:
-      # Bioconductor branch names are the image tags; anything else (a sha) builds on devel.
-      tag: ${{ startsWith(needs.resolve.outputs.branch, 'RELEASE_') && needs.resolve.outputs.branch || 'devel' }}
+      tag: ${{ needs.resolve.outputs.tag }}
+      images: ${{ needs.resolve.outputs.images }}
       universe: ${{ needs.resolve.outputs.universe }}
 
   summary:
+    # Writes record.json (build record v2, seandavi/bioc-infrastructure#288) as artifact `record`,
+    # on every run, failed ones included, and attests the package files it names.
     needs: [resolve, build, docker]
     if: always()
     runs-on: ubuntu-latest
+    permissions:
+      actions: read        # this run's jobs and artifacts
+      contents: read
+      id-token: write      # attestation
+      attestations: write
     steps:
-      - name: Write result.json
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@v8
+        continue-on-error: true  # a run that built nothing still gets a record
+        with:
+          pattern: package-*
+          path: artifacts
+      - name: Write record.json
+        id: record
         env:
-          REPOSITORY: ${{ inputs.repository }}
-          REF: ${{ inputs.ref }}
-          SHA: ${{ needs.resolve.outputs.sha }}
-          BRANCH: ${{ needs.resolve.outputs.branch }}
-          RUN_ID: ${{ inputs.run_id }}
-          PACKAGE: ${{ needs.build.outputs.package }}
-          VERSION: ${{ needs.build.outputs.version }}
-          RESULT: ${{ needs.build.result }}
-          DOCKER: ${{ needs.docker.result }}
+          GH_TOKEN: ${{ github.token }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CONTEXT: >-
+            {"builder": {"id": "bioc-builder-toy", "trust": "report",
+                         "gh_repo": ${{ toJSON(github.repository) }}, "workflow_ref": ${{ toJSON(github.workflow_ref) }},
+                         "run_id": ${{ github.run_id }}, "run_attempt": ${{ github.run_attempt }},
+                         "run_url": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+                         "correlation_id": ${{ toJSON(inputs.run_id) }}},
+             "source": {"git_url": ${{ toJSON(inputs.repository) }}, "ref": ${{ toJSON(inputs.ref) }},
+                        "branch": ${{ toJSON(needs.resolve.outputs.branch) }}, "commit": ${{ toJSON(needs.resolve.outputs.sha) }},
+                        "subdir": ${{ toJSON(inputs.subdir) }}},
+             "bioc_branch": ${{ toJSON(needs.resolve.outputs.tag) }}, "universe": ${{ toJSON(needs.resolve.outputs.universe) }},
+             "package": ${{ toJSON(needs.build.outputs.package) }}, "version": ${{ toJSON(needs.build.outputs.version) }}}
         run: |
-          jq -n --arg repository "$REPOSITORY" --arg ref "$REF" --arg sha "$SHA" \
-                --arg branch "$BRANCH" --arg run_id "$RUN_ID" --arg package "$PACKAGE" \
-                --arg version "$VERSION" --arg result "$RESULT" --arg docker "$DOCKER" \
-                '$ARGS.named' > result.json
-          cat result.json
-          echo "### $PACKAGE $VERSION: $RESULT (docker: $DOCKER)" >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p artifacts record
+          jq . <<< "$CONTEXT" > context.json
+          gh api --paginate "$RUN/jobs" --jq '.jobs[] | tojson' > jobs.ndjson
+          gh api --paginate "$RUN/artifacts" --jq '.artifacts[] | tojson' > artifacts.ndjson
+          python3 -I scripts/record.py context.json jobs.ndjson artifacts.ndjson artifacts > record/record.json
+          jq -r '"### \(.package) \(.version): \(.status)", "",
+                 "| job | R | verdict |", "|---|---|---|",
+                 (.jobs[] | select(.config) | "| \(.config) | \(.r_version) | \(.verdict) |")' \
+            record/record.json >> "$GITHUB_STEP_SUMMARY"
+          # the files the record names, for the attestation
+          { echo "subjects<<EOF"
+            jq -r '(.tarball // empty), .binaries[] | "artifacts/\(.artifact)/\(.file)"' record/record.json
+            echo EOF; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
-          name: result
-          path: result.json
+          name: record
+          path: record/record.json
+      - name: Attest package files
+        if: steps.record.outputs.subjects != ''
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            ${{ steps.record.outputs.subjects }}
+            record/record.json
