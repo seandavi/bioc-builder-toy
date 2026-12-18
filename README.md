@@ -22,9 +22,8 @@ record registry-next reads to take a build in. It names the commit built, every 
 config, R version and verdict, and every package file with its artifact, sha256 and, for the
 docker binaries, image digest and distro. `scripts/record.py` writes it (`python3
 scripts/test_record.py` checks it), and the run attests the files it names. Only runs of `main`
-are meant to count: registry-next's allowlist (bioc-infrastructure#297) is to pin this workflow on
-`refs/heads/main`, so builds dispatched from
-other branches are never taken in.
+are meant to count: registry-next's allowlist (bioc-infrastructure#297) is to pin this workflow
+on `refs/heads/main`, so builds dispatched from other branches are never taken in.
 
 ```sh
 just build https://git.bioconductor.org/packages/BiocBaseUtils   # one package, devel
