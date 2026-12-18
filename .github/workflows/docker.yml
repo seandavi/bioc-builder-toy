@@ -15,6 +15,12 @@ on:
         description: r-universe the dependency sources come from (bioc is devel, bioc-release is release)
         type: string
         default: bioc
+      images:
+        # {"x86_64": "<repo>@sha256:…", "arm64": "<repo>@sha256:…"}: the tag's per-arch digests,
+        # resolved once in build-package.yml so the record names exactly the image each binary came from
+        description: Per-arch image references, pinned by digest
+        type: string
+        required: true
 
 jobs:
   docker:
@@ -26,7 +32,7 @@ jobs:
         arch: [x86_64, arm64]
     runs-on: ubuntu-26.04${{ matrix.arch == 'arm64' && '-arm' || '' }}
     timeout-minutes: 150
-    container: bioconductor/bioconductor_docker:${{ inputs.tag }}
+    container: ${{ fromJSON(inputs.images)[matrix.arch] }}
     defaults:
       run:
         shell: bash  # explicit, for pipefail: the default shell has none
@@ -49,6 +55,7 @@ jobs:
           echo "FILE=$FILE" >> "$GITHUB_ENV"
           echo "PACKAGE=${FILE%%_*}" >> "$GITHUB_ENV"
           echo "r=$( [ "$R_VERSION" = devel ] && echo devel || echo release )" >> "$GITHUB_OUTPUT"
+          echo "rversion=$(Rscript -e 'cat(format(getRversion()))')" >> "$GITHUB_OUTPUT"
           Rscript - "$FILE" <<'EOF'
           f <- commandArgs(TRUE)
           pkg <- sub("_.*", "", f)
@@ -61,15 +68,34 @@ jobs:
           EOF
 
       - name: Build binary
+        # R CMD INSTALL test-loads the installed package, so a binary here is one that loads.
         run: R CMD INSTALL --build "$FILE" 2>&1 | tee build.log
 
+      - name: Write pkgdata.txt
+        # The same file r-universe's store-package writes, plus IMAGE, so record.py reads
+        # every package artifact one way.
+        id: pkgdata
+        if: always()
+        env:
+          IMAGE: ${{ fromJSON(inputs.images)[matrix.arch] }}
+        run: |
+          bin=$(ls *_R_*.tar.gz 2>/dev/null | head -1 || true)
+          verdict=$([ -n "$bin" ] && echo OK || echo FAIL)
+          . /etc/os-release
+          printf "%s='%s'\n" JOB_STATUS "${{ job.status }}" DISTRO "$VERSION_CODENAME" FILE "$bin" \
+            TARGET linux CHECKSTATUS "$verdict" IMAGE "$IMAGE" > pkgdata.txt
+          cat pkgdata.txt
+          echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v7
+        id: artifact
         if: always()
         with:
           name: package-docker-${{ inputs.tag }}-${{ matrix.arch }}
           path: |
             *_R_*.tar.gz
             build.log
+            pkgdata.txt
 
       # Experiment: does r-universe's Linux binary from this run load in this image? If it
       # always does, the container-binaries build is redundant with r-universe's.
@@ -95,3 +121,7 @@ jobs:
           echo "### bioconductor_docker:${{ inputs.tag }} ${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"
           ls *_R_*.tar.gz >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "no binary" >> "$GITHUB_STEP_SUMMARY"
           echo "r-universe ${{ steps.deps.outputs.r }} binary loads here: ${{ steps.load.outcome || 'no binary' }}" >> "$GITHUB_STEP_SUMMARY"
+      # r-universe's convention, which record.py parses: config, R version, verdict, artifact id.
+      - name: "${{'Conclude'}}: docker-${{ inputs.tag }}-${{ matrix.arch }}: ${{ steps.deps.outputs.rversion }}: ${{ steps.pkgdata.outputs.verdict || 'FAIL' }}: ${{ steps.artifact.outputs.artifact-id }}"
+        if: always()
+        run: echo "Artifact URL ${{ steps.artifact.outputs.artifact-url }}"
