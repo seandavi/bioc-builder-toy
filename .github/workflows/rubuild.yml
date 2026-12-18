@@ -1,7 +1,7 @@
 # Vendored from r-universe-org/workflows .github/workflows/build.yml
 # @ 8ba751f312cff24cb86583b4b874a67eacd514ca (v3, 2026-11-25).
-# Only local change: the build matrix step (search "LOCAL CHANGE"). To resync,
-# re-fetch that file and re-apply it.
+# Local changes: the build matrix step and TinyTeX on macOS/Windows (search
+# "LOCAL CHANGE"). To resync, re-fetch that file and re-apply them.
 on:
   workflow_call:
     inputs:
@@ -233,6 +233,10 @@ jobs:
         with:
           sourcepkg: ${{ needs.source.outputs.sourcepkg }}
           ostype: ${{ needs.source.outputs.ostype }}
+      # LOCAL CHANGE. ponytail: r-universe's runners have no LaTeX, so PDF vignettes/tests fail; TinyTeX
+      # for every package costs ~1 min, gate it on the package's needs if that adds up.
+      - name: "Install TinyTeX"
+        uses: r-lib/actions/setup-tinytex@v2
       - name: "R CMD check"
         uses: r-universe-org/actions/windows-check@v12
         id: check
@@ -296,6 +300,10 @@ jobs:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
           sourcepkg: ${{ needs.source.outputs.sourcepkg }}
+      # LOCAL CHANGE. ponytail: r-universe's runners have no LaTeX, so PDF vignettes/tests fail; TinyTeX
+      # for every package costs ~1 min, gate it on the package's needs if that adds up.
+      - name: "Install TinyTeX"
+        uses: r-lib/actions/setup-tinytex@v2
       - name: "R CMD check"
         uses: r-universe-org/actions/macos-check@v12
         id: check
