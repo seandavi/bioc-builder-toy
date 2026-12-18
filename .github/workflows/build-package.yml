@@ -52,8 +52,10 @@ jobs:
         run: |
           if line=$(git ls-remote --exit-code "$REPOSITORY" "refs/heads/$REF"); then
             sha=$(cut -f1 <<< "$line" | head -1) branch=$REF
+          elif [[ $REF =~ ^[0-9a-f]{40}$ ]]; then
+            sha=$REF branch=$BRANCH  # a commit; the record's commit is always a full sha
           else
-            sha=$REF branch=$BRANCH  # not a branch name: treat ref as a commit, as before
+            echo "::error::$REF is neither a branch of $REPOSITORY nor a full commit sha"; exit 1
           fi
           [[ $branch == RELEASE_* ]] && default=bioc-release || default=bioc
           # Bioconductor branch names are the image tags; anything else (a sha) builds on devel.
