@@ -165,3 +165,14 @@ jobs:
           subject-path: |
             ${{ steps.record.outputs.subjects }}
             record/record.json
+      - name: Tell the registry
+        # "Look at this run now" (seandavi/bioc-infrastructure#297). The registry reads the run, its
+        # artifacts and record.json from GitHub itself, so the body names the run and nothing else.
+        # Its cron sweep finds runs this misses, so a failure here never fails the build.
+        continue-on-error: true
+        env:
+          BODY: '{"gh_repo": ${{ toJSON(github.repository) }}, "run_id": ${{ github.run_id }}}'
+        run: |
+          curl -sS --max-time 300 -X POST https://registry.bioconductor.org/intake/hint \
+            -H 'content-type: application/json' -d "$BODY" | tee hint.json
+          echo; jq -r '"", "registry: \(.status // .error) \(.trust // "") \((.reasons // []) | join("; "))"' hint.json >> "$GITHUB_STEP_SUMMARY"
