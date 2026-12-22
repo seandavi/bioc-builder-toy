@@ -1,1 +1,22 @@
-[]
+[
+  "BiocBuildReporter",
+  "ClustIRR",
+  "LEA",
+  "MRCCC",
+  "MSstatsShiny",
+  "MungeSumstats",
+  "PhyloProfile",
+  "SPOTlight",
+  "TREG",
+  "amplican",
+  "circaTime",
+  "epialleleR",
+  "gesel",
+  "ggmsa",
+  "igblastr",
+  "knowYourCG",
+  "panpathAudit",
+  "qsvaR",
+  "recount3",
+  "rgsepd"
+]
