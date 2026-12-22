@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Bioconductor build scheduler</title>
+  <meta name="description" content="What the Bioconductor trial builder is building, what waits, and why.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1 4h14M1 8h9M1 12h5' stroke='%230b7285' stroke-width='3'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to the builds</a>
+
+  <p class="ribbon" id="demo-ribbon" hidden>Demo: every package state, commit and time on this page is invented.</p>
+
+  <header>
+    <div class="masthead">
+      <p class="name">Bioconductor build scheduler</p>
+      <p class="link-state" id="link-state" data-state="connecting"><span class="lamp" aria-hidden="true"></span><span id="link-text">Connecting</span> <button id="retry" type="button" hidden>Try now</button></p>
+    </div>
+    <h1 id="headline">Connecting to the scheduler.</h1>
+    <p class="mode-note" id="mode-note" hidden></p>
+    <ul class="alerts" id="alerts" hidden></ul>
+    <dl class="vitals" id="vitals" hidden></dl>
+  </header>
+
+  <main id="main" tabindex="-1" hidden>
+    <section id="inflight-section" aria-labelledby="inflight-h">
+      <h2 id="inflight-h">Building now <span class="count" id="inflight-count"></span></h2>
+      <div id="inflight"></div>
+      <div class="legend" id="stage-legend"></div>
+    </section>
+
+    <div class="columns">
+      <div>
+        <section id="review-section" aria-labelledby="review-h" hidden>
+          <h2 id="review-h">Needs review</h2>
+          <div id="review"></div>
+          <p class="legend">GitHub did not answer when these builds were sent, and no run with their id has been found. They may be running or not, so they are not sent again until a maintainer has looked. Each line gives the package, stream, commit, when it was sent, and the id at the end of the run's title.</p>
+        </section>
+
+        <section id="queue-section" aria-labelledby="queue-h">
+          <h2 id="queue-h">Queue <span class="count" id="queue-count"></span></h2>
+          <div id="queue"></div>
+          <p class="legend">In the order they will start, manual builds first. Each line gives the package, stream, commit, the reason for the build, and what it waits for.</p>
+        </section>
+
+        <section id="recent-section" aria-labelledby="recent-h">
+          <h2 id="recent-h">Recently finished</h2>
+          <div id="recent"></div>
+          <div class="legend" id="recent-legend"></div>
+        </section>
+
+        <section id="would-section" aria-labelledby="would-h">
+          <h2 id="would-h">Would be built</h2>
+          <div id="would"></div>
+          <p class="legend" id="would-legend"></p>
+        </section>
+      </div>
+
+      <section id="commits-section" aria-labelledby="commits-h">
+        <h2 id="commits-h">Incoming commits</h2>
+        <div id="commits"></div>
+        <div class="legend" id="signal-legend"></div>
+      </section>
+    </div>
+  </main>
+
+  <footer>
+    <p>A build starts when a package's newest commit, or the build setup (its epoch), differs from what was last tried. A failed build is not repeated for the same commit, except once after a machine failure.</p>
+    <p><a href="api/state">State</a>, <a href="api/decisions">decisions</a> and <a href="api/dry-run-report">feed report</a> as JSON. <a href="https://github.com/seandavi/bioc-builder-toy/tree/main/scheduler">Source</a>. <a href="https://seandavi.github.io/bioc-infrastructure/adr/0021-builders-push-finished-builds-the-registry-only-listens.html">Design (ADR 0021)</a>.</p>
+  </footer>
+
+  <p class="visually-hidden" role="status" id="announce"></p>
+  <noscript><p class="ribbon">This page needs JavaScript. The same data is at <a href="api/state">api/state</a>.</p></noscript>
+</body>
+</html>

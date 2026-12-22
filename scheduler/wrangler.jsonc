@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "bioc-scheduler",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  // Fetch other Workers' public hostnames (the registry, the website) like any other client.
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  // The dashboard: plain files, served without running the Worker.
+  "assets": { "directory": "./public" },
+  // One object, named "main", holds all state and does all the work from its alarm.
+  "durable_objects": { "bindings": [{ "name": "SCHEDULER", "class_name": "Scheduler" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Scheduler"] }],
+  // Per viewer, route and data center: requests that may go past the cache to the object.
+  "ratelimits": [{ "name": "PUBLIC_LIMIT", "namespace_id": "110021", "simple": { "limit": 60, "period": 60 } }],
+  // Only a watchdog: it makes the object set its alarm again.
+  "triggers": { "crons": ["*/15 * * * *"] },
+  "observability": { "enabled": true }
+}

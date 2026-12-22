@@ -1,0 +1,146 @@
+<rss version="2.0">
+  <channel>
+  <title>GIT: Bioconductor (master)</title>
+  <link>https://bioconductor.org/</link>
+  <description>Git commit log</description>
+  <language>en-us</language>
+  <copyright />
+  <item>
+    <title>SynExtend</title>
+    <link>https://bioconductor.org/packages/devel/SynExtend/</link>
+    <description> fix .Rbuildignore mistake, sync devel versioning
+ </description>
+    <author> A Maintainer &lt;maintainer@example.org&gt; </author>
+    <pubDate>2026-12-21 15:50:14 -0600</pubDate>
+    <guid>e4cbd10118fbca89ddb9a8f0abca5ad8af7df6e8</guid>
+  </item>
+  <item>
+    <title>SynExtend</title>
+    <link>https://bioconductor.org/packages/devel/SynExtend/</link>
+    <description> Merge remote-tracking branch 'upstream/devel' into devel
+merge version bump from bioc devel
+ </description>
+    <author> A Maintainer &lt;maintainer@example.org&gt; </author>
+    <pubDate>2026-12-21 15:45:04 -0600</pubDate>
+    <guid>cc33d0e3a9dffde7621e6755777fe5289e8e2593</guid>
+  </item>
+  <item>
+    <title>SummarizedExperiment</title>
+    <link>https://bioconductor.org/packages/devel/SummarizedExperiment/</link>
+    <description> SummarizedExperiment 1.45.1: Drop arbind()/acbind() methods for Matrix objects
+ </description>
+    <author> A Maintainer &lt;maintainer@example.org&gt; </author>
+    <pubDate>2026-12-21 12:20:56 -0800</pubDate>
+    <guid>7826eef5ff1e92c7c4c957dc3aaad3e20db9889d</guid>
+  </item>
+  <item>
+    <title>OrganismDbi</title>
+    <link>https://bioconductor.org/packages/devel/OrganismDbi/</link>
+    <description> bump version
+ </description>
+    <author> A Maintainer &lt;maintainer@example.org&gt; </author>
+    <pubDate>2026-12-21 14:33:46 -0500</pubDate>
+    <guid>c711cdbd57b826dd81337bc697d3e49ce8007a06</guid>
+  </item>
+  <item>
+    <title>BiocBuildReporter</title>
+    <link>https://bioconductor.org/packages/devel/BiocBuildReporter/</link>
+    <description> Update base url
+ </description>
+    <author> A Maintainer &lt;maintainer@example.org&gt; </author>
+    <pubDate>2026-12-21 14:16:38 -0500</pubDate>
+    <guid>181d6a7e36f085d8f01d30bdcc1517ab285708bd</guid>
+  </item>
+  <item>
+    <title>biomaRt</title>
+    <link>https://bioconductor.org/packages/devel/biomaRt/</link>
+    <description> Bump version
+ </description>
+    <author> A Maintainer &lt;maintainer@example.org&gt; </author>
+    <pubDate>2026-12-21 20:11:42 +0100</pubDate>
+    <guid>7875a96f66d549541aace8bd4ee071d67960d5d1</guid>
+  </item>
+  <item>
+    <title>biomaRt</title>
+    <link>https://bioconductor.org/packages/devel/biomaRt/</link>
+    <description> Skip tests on r-universe
+ </description>
+    <author> A Maintainer &lt;maintainer@example.org&gt; </author>
+    <pubDate>2026-12-21 20:11:29 +0100</pubDate>
+    <guid>549c28d7810609d10c9e72d0a47172f14202bdf9</guid>
+  </item>
+  <item>
+    <title>spatialLIBD</title>
+    <link>https://bioconductor.org/packages/devel/spatialLIBD/</link>
+    <description> Show the visitor map on the shiny-server error page
+
+Replace the ClustrMaps widget with the spatialLIBD visitor map report
+and link to research.libd.org, then re-render error.html with
+js4shiny::html_document_js.
+
+Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;
+ </description>
+    <author> A Maintainer &lt;maintainer@example.org&gt; </author>
+    <pubDate>2026-12-21 13:44:29 -0500</pubDate>
+    <guid>6106096227783ebdca507338ba694aebbc566d84</guid>
+  </item>
+  <item>
+    <title>spatialLIBD</title>
+    <link>https://bioconductor.org/packages/devel/spatialLIBD/</link>
+    <description> Describe the visitor map as engaged visits
+
+The map now counts engaged visits over the last 12 months, which leaves
+out most visits from bots, so say so instead of "number of visitors".
+
+Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;
+ </description>
+    <author> A Maintainer &lt;maintainer@example.org&gt; </author>
+    <pubDate>2026-12-21 13:43:42 -0500</pubDate>
+    <guid>6fba3d111c9c44fa408729d4f99e15b495729650</guid>
+  </item>
+  <item>
+    <title>recount3</title>
+    <link>https://bioconductor.org/packages/devel/recount3/</link>
+    <description> Describe the visitor map as engaged visits
+
+The map now counts engaged visits over the last 12 months, which leaves
+out most visits from bots, so say so instead of "number of visitors".
+
+Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;
+ </description>
+    <author> A Maintainer &lt;maintainer@example.org&gt; </author>
+    <pubDate>2026-12-21 13:43:40 -0500</pubDate>
+    <guid>c0726c39714343b6d85201b6bb0dd584fec6b6fc</guid>
+  </item>
+  <item>
+    <title>recount3</title>
+    <link>https://bioconductor.org/packages/devel/recount3/</link>
+    <description> Use the standardized visitor map report
+
+The new Data Studio report shares the layout of the other visitor maps
+(canvas 1000x449, map and table at the same positions), counts engaged
+visits instead of users to leave out most bot traffic, and covers a
+rolling 12 months instead of the previous calendar year.
+
+Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;
+ </description>
+    <author> A Maintainer &lt;maintainer@example.org&gt; </author>
+    <pubDate>2026-12-21 13:14:51 -0500</pubDate>
+    <guid>c1dfb6459d1e0122eaee988c9fbd1baaec2b3ae7</guid>
+  </item>
+  <item>
+    <title>recount</title>
+    <link>https://bioconductor.org/packages/devel/recount/</link>
+    <description> Describe the visitor map as engaged visits
+
+The map now counts engaged visits over the last 12 months, which leaves
+out most visits from bots, so say so instead of "number of visitors".
+
+Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;
+ </description>
+    <author> A Maintainer &lt;maintainer@example.org&gt; </author>
+    <pubDate>2026-12-21 13:43:40 -0500</pubDate>
+    <guid>460cb69f6acdcca5e059260f5b963377f35a4337</guid>
+  </item>
+</channel>
+</rss>
