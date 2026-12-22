@@ -146,7 +146,7 @@ jobs:
                          "run_url": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
                          "correlation_id": ${{ toJSON(inputs.run_id) }}},
              "repository": ${{ toJSON(inputs.repository) }}, "ref": ${{ toJSON(inputs.ref) }},
-             "subdir": ${{ toJSON(inputs.subdir) }}, "resolved": ${{ toJSON(needs.resolve.outputs) }},
+             "subdir": ${{ toJSON(inputs.subdir) }}, "skip": ${{ toJSON(inputs.skip) }}, "resolved": ${{ toJSON(needs.resolve.outputs) }},
              "source": {"artifact": ${{ toJSON(needs.build.outputs.artifact) }}, "sha256": ${{ toJSON(needs.build.outputs.sha256) }}}}
         run: |
           python3 -I scripts/record.py delivery

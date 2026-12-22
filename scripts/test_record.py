@@ -18,7 +18,7 @@ from record import Rejected, record
 sha = lambda b: hashlib.sha256(b).hexdigest()
 BASE, DOCKER = "base@sha256:b", {"x86_64": "bioc@sha256:x", "arm64": "bioc@sha256:a"}
 CTX = {
-    "builder": {"gh_repo": "o/toy", "run_id": 7, "run_attempt": 1}, "repository": "https://x.org/demo", "ref": "devel", "subdir": "",
+    "builder": {"gh_repo": "o/toy", "run_id": 7, "run_attempt": 1}, "repository": "https://x.org/demo", "ref": "devel", "subdir": "", "skip": "",
     "resolved": {"sha": "a" * 40, "branch": "devel", "package": "demo", "version": "1.2.3", "r": "devel", "r_line": "4.7",
                  "image": BASE, "distro": "resolute", "universe": "bioc", "images": json.dumps(DOCKER), "branch_head": "true"},
     "source": {"artifact": "10", "sha256": sha(b"source")},
@@ -98,6 +98,7 @@ def rejected(why, **kwargs):
 # a good build
 r, staged = run()
 assert (r["package"], r["version"], r["status"]) == ("demo", "1.2.3", "ok"), r
+assert r["skip"] == "", r
 assert [j["job_id"] for j in r["jobs"]] == [1, 2, 3, 4, 5, 7], "skipped, summary and push jobs are left out"
 resolve, source, linux, docker, windows, checks = r["jobs"]
 assert (resolve["config"], resolve["verdict"], resolve["image"]) == (None, None, None), "resolve reports nothing"

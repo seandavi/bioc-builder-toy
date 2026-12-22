@@ -4,7 +4,7 @@ package files it names.
 
 Usage: CONTEXT=... GH_TOKEN=... record.py OUT
 
-CONTEXT is JSON: `builder`, `repository`, `ref`, `subdir`, `resolved`, the outputs of resolve.py, and
+CONTEXT is JSON: `builder`, `repository`, `ref`, `subdir`, `skip`, `resolved`, the outputs of resolve.py, and
 `source`, the source job's outputs `artifact` and `sha256`, which every other job was given.
 Writes OUT/record.json and OUT/files/<artifact>/<file>.
 
@@ -207,6 +207,8 @@ def record(ctx, attempts, artifacts, files, fetch):
                    # whether the commit was its branch's head when the run started
                    "branch_head": {"true": True, "false": False}.get(run.get("branch_head"))},
         "bioc_branch": run.get("branch") or None, "universe": run.get("universe") or None,
+        "skip": ctx["skip"],  # as asked for; the registry publishes only builds that skipped nothing
+        "skip": ctx["skip"],  # as asked for: the registry publishes only builds that skipped nothing
         "tarball": tarball, "jobs": out_jobs, "binaries": binaries,
     }
 
