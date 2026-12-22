@@ -1,5 +1,5 @@
 # Build one R package from a git URL, on the one R version its Bioconductor branch uses.
-# Dispatch: gh workflow run build-package.yml -f repository=<url> -f ref=<branch|sha>
+# Dispatch: gh workflow run build-package.yml -f repository=<url> -f ref=<devel|RELEASE_3_24>
 name: Build package
 run-name: ${{ inputs.repository }}@${{ inputs.ref }}${{ inputs.run_id && format(' [{0}]', inputs.run_id) || '' }}
 

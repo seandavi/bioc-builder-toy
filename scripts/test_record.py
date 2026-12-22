@@ -4,11 +4,13 @@ import copy
 import hashlib
 import io
 import json
+import os
 import stat
 import tempfile
 import zipfile
 from pathlib import Path
 
+import record as script
 from record import Rejected, record
 
 BASE, DOCKER = "base@sha256:b", {"x86_64": "bioc@sha256:x", "arm64": "bioc@sha256:a"}
@@ -159,4 +161,38 @@ rejected("cannot read", change=says("linux-devel-x86_64: 4.7.0: OK: 11: OK: 12")
 rejected("cannot read", change=says("linux-devel-x86_64: 4.7.0: PERFECT: 11"))
 rejected("ran R 4.6.2, not 4.7", change=says("linux-devel-x86_64: 4.6.2: OK: 11"))
 rejected("the same name", jobs=[*JOBS, JOBS[1]])  # two sources
+
+# the whole script, with a `gh` that answers from files: a download that fails, or is not what GitHub
+# listed, leaves no record; it is not taken for a failed build
+script.time.sleep = lambda seconds: None
+FAKE_GH = """#!/bin/sh
+case "$2" in
+  */attempts/1/jobs*) cat "$FAKE/jobs" ;;
+  */runs/7/artifacts*) cat "$FAKE/artifacts" ;;
+  */artifacts/*/zip) f="${2%/zip}"; cat "$FAKE/${f##*/}" ;;
+esac
+"""
+for broken in (None, "missing", "changed"):
+    with tempfile.TemporaryDirectory() as tmp:
+        listed = [{**a, "size_in_bytes": len(z), "digest": f"sha256:{sha(z)}"} for a, z in ARTIFACTS.values()]
+        lines = lambda items: "".join(json.dumps(i) + "\n" for i in items)
+        for name, data in {"gh": FAKE_GH, "jobs": lines(JOBS), "artifacts": lines(listed)}.items():
+            Path(tmp, name).write_text(data)
+        for id, (_, z) in ARTIFACTS.items():
+            Path(tmp, str(id)).write_bytes(z)
+        Path(tmp, "gh").chmod(0o755)
+        if broken == "missing":
+            Path(tmp, "10").unlink()
+        if broken == "changed":
+            Path(tmp, "10").write_bytes(ARTIFACTS[11][1])
+        os.environ.update(FAKE=tmp, CONTEXT=json.dumps(CTX), PATH=f"{tmp}:{os.environ['PATH']}")
+        out = Path(tmp, "out")
+        try:
+            script.main(out)
+        except Rejected as e:
+            assert broken and {"missing": "did not give", "changed": "digest"}[broken] in str(e), e
+            assert not (out / "record.json").exists()
+        else:
+            assert not broken and json.loads((out / "record.json").read_text())["status"] == "ok"
+            assert (out / "files" / "package-source" / SOURCE).read_bytes() == b"source"
 print("ok")
