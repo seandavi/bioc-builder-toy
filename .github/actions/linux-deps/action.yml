@@ -1,0 +1,24 @@
+name: 'Get package dependencies'
+description: 'Get package dependencies'
+inputs:
+  sourcepkg:
+    description: 'File of the source package'
+    required: true
+outputs:
+  rversion:
+    description: 'Version of R'
+    value: ${{steps.getdeps.outputs.rversion}}
+
+runs:
+  using: "composite"
+  steps:
+      ## NOTE: ${{github.action_path}} does not work within container script, we need $GITHUB_ACTION_PATH
+    - id: getdeps
+      name: Install package dependencies
+      run: |
+        Rscript "${GITHUB_ACTION_PATH}/../getdeps.R" "$SOURCEPKG"
+        mkdir -p mylib
+      shell: bash
+      env:
+        SOURCEPKG: ${{inputs.sourcepkg}} # Local change: through env
+        R_ENVIRON_USER: ${{github.action_path}}/../check.Renviron

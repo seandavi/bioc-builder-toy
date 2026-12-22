@@ -1,0 +1,135 @@
+name: 'Prepare Windows'
+description: 'Prepare Windows'
+inputs:
+  source-artifact: # Local change
+    description: 'ID of the artifact with the source package'
+    required: true
+  java:
+    description: 'Package depends on rJava'
+    required: false
+  jags:
+    description: 'Package depends on JAGS'
+    required: false
+  quarto:
+    description: 'Package depends on Quarto'
+    required: false
+  cargo:
+    description: 'Package depends on Rust'
+    required: false
+
+runs:
+  using: "composite"
+  steps:
+    # actions/cache stores paths relative to the workspace, so a cache of C:\rtools45-aarch64
+    # saved with the workspace on C: restores to D:\rtools45-aarch64 when the workspace is on D:.
+    # Therefore we install Rtools on the same drive as the workspace.
+    - name: Find Rtools location
+      run: |
+        $rtools = (Split-Path -Qualifier $env:GITHUB_WORKSPACE) + "\rtools45-aarch64"
+        "RTOOLS45_AARCH64_HOME=$rtools" >> $env:GITHUB_ENV
+      shell: pwsh
+      if: runner.arch == 'arm64'
+
+    # Local change: no actions/cache step for Rtools. It saved Rtools after package code had run, for
+    # later builds to use.
+
+    - name: Install Rtools on ARM64
+      run: |
+        $rtools = $env:RTOOLS45_AARCH64_HOME
+        if (Test-Path -path $rtools) {
+          Write-Output "Found cached $rtools"
+        } else {
+          curl -o rtools45.exe -L https://github.com/r-windows/rtools-chocolatey/releases/download/6768/rtools45-aarch64-6768-6492.exe
+          Start-Process "rtools45.exe" -argumentlist "/VERYSILENT /SUPPRESSMSGBOXES /DIR=$rtools" -wait
+          Remove-Item rtools45.exe
+          if (-not (Test-Path -path $rtools)) {
+            throw "Rtools was not installed in $rtools"
+          }
+        }
+        "R_PLATFORM_PKGTYPE=windows.binary.clang-aarch64" >> $env:GITHUB_ENV
+
+      shell: pwsh
+      if: runner.arch == 'arm64'
+
+    - name: Normalize Rtools
+      run: |
+        if [ "$RTOOLS46_HOME" ]; then
+          echo "Found preinstalled toolchain in $RTOOLS46_HOME"
+          echo "RTOOLS45_HOME=$RTOOLS46_HOME" >> $GITHUB_ENV
+          echo "RTOOLS44_HOME=$RTOOLS46_HOME" >> $GITHUB_ENV
+        elif [ "$RTOOLS45_HOME" ]; then
+          echo "Found preinstalled toolchain in $RTOOLS45_HOME"
+          echo "RTOOLS46_HOME=$RTOOLS45_HOME" >> $GITHUB_ENV
+          echo "RTOOLS44_HOME=$RTOOLS45_HOME" >> $GITHUB_ENV
+        fi
+        #if [ "$UNIVERSE_NAME" = "cran" ] || [ "$UNIVERSE_NAME" = "bioc" ]; then
+        #  echo "_R_INSTALL_TIME_PATCHES_=https://www.r-project.org/nosvn/winutf8/ucrt3/" >> $GITHUB_ENV
+        #fi
+      shell: bash
+      if: runner.arch != 'arm64'
+
+    - name: Set some variables
+      shell: bash
+      run: |
+        if [[ "${{runner.arch}}" == "ARM64" ]]; then
+          echo "JAVA_HOME=$JAVA_HOME_21_AARCH64" >> $GITHUB_ENV
+        else
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> $GITHUB_ENV
+        fi
+        
+        # Sources: https://github.com/r-universe-org/patches
+        # Format: https://www.r-project.org/nosvn/winutf8/ucrt3/patches_aarch64/
+        if [ "$UNIVERSE_NAME" = "cran" ] || [ "$UNIVERSE_NAME" = "bioc" ] || [ "$UNIVERSE_NAME" = "bioc-release" ] || [ "$UNIVERSE_NAME" = "r-multiverse" ] || [ "$UNIVERSE_NAME" = "r-multiverse-staging" ]; then
+          echo "_R_INSTALL_TIME_PATCHES_=http://contributor.r-project.org/windows-arm64/patches" >> $GITHUB_ENV
+        fi
+
+    - name: "Shim Rust / Cargo on WINARM"
+      run: |
+        rustup target add aarch64-pc-windows-gnullvm || true
+        echo "HOST_CARGO=$(which cargo)" >> $GITHUB_ENV
+        echo "CARGO_BUILD_TARGET=aarch64-pc-windows-gnullvm" >> $GITHUB_ENV
+        echo "${GITHUB_ACTION_PATH}/shims" >> $GITHUB_PATH
+
+      shell: bash
+      if: inputs.cargo && runner.arch == 'arm64'
+
+    - name: "Install JAGS if needed"
+      run: |
+        if ("${{runner.arch}}" -eq "ARM64") {
+            $url = "https://github.com/r-universe-org/actions/releases/download/JAGS-5/JAGS-5.0.2-aarch64.exe"
+        } else {
+            $url = "https://github.com/r-universe-org/actions/releases/download/JAGS-5/JAGS-5.0.2-x86_64.exe"
+        }
+        $jags = Join-Path $env:RUNNER_TEMP 'JAGS.exe'
+        curl.exe -sSL -o $jags $url
+        Start-Process $jags -ArgumentList '/S','/AllUsers' -Wait
+      shell: pwsh
+      if: inputs.jags
+
+    - name: "Install Pandoc"
+      run: |
+        curl -sSLo pandoc.zip -sSL https://github.com/jgm/pandoc/releases/download/3.9/pandoc-3.9-windows-x86_64.zip
+        /c/Windows/System32/tar.exe -xf pandoc.zip
+        cp -vf "pandoc-3.9/pandoc.exe" "/c/windows/"
+        rm -Rf pandoc*
+      shell: bash
+      continue-on-error: true
+
+    - name: "Install Quarto"
+      run: choco install -y --no-progress quarto
+      shell: pwsh
+      if: inputs.quarto
+      continue-on-error: true
+
+    - name: Get source package
+      # Local change: pinned, and by id: a name can be taken over by another job of the run
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        artifact-ids: ${{inputs.source-artifact}}
+        path: .
+
+# Adds a preinstalled (cached) python version to the path
+    - name: Set python version
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0; local change: pinned
+      with:
+        python-version: '3.13'

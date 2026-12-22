@@ -1,0 +1,22 @@
+name: 'Build package'
+description: 'Prepare and build package'
+inputs:
+  sourcepkg:
+    description: 'File of the source package'
+    required: true
+  ostype:
+    description: 'Package OS_type value'
+    required: false
+
+runs:
+  using: "composite"
+  steps:
+    # TODO: 2025: better use bash for now because 'cmd' did does fail on error?
+    # TODO: 2026: however Rgraphviz does not work with bash because spaces in PATH
+    - name: Build the package
+      shell: bash
+      if: ${{inputs.ostype != 'unix'}}
+      run: R CMD INSTALL "$SOURCEPKG" --library=mylib --build 2>&1 | tee install.log
+      env:
+        SOURCEPKG: ${{inputs.sourcepkg}} # Local change: through env
+        R_ENVIRON_USER: ${{github.action_path}}/../check.Renviron

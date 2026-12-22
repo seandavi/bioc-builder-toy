@@ -13,3 +13,9 @@ runs:
 # Download every artifact of a run into runs/<id>/
 fetch id:
     gh run download {{id}} --dir runs/{{id}}
+
+# Unit tests of the scripts
+test:
+    python3 scripts/test_resolve.py
+    python3 scripts/test_record.py
+    python3 scripts/test_push.py

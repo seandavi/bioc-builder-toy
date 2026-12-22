@@ -1,0 +1,2 @@
+# Windows runners would otherwise check scripts out with CRLF, which breaks the vendored actions.
+* -text

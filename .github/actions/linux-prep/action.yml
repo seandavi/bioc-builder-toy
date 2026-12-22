@@ -1,0 +1,30 @@
+name: 'Prepare Linux'
+description: 'Prepare Linux'
+inputs:
+  source-artifact: # Local change
+    description: 'ID of the artifact with the source package'
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Prep Linux
+      shell: bash
+      run: |
+        nohup Xvfb :6 -screen 0 1280x1024x24 > /tmp/X.log 2>&1 &
+        echo "DISPLAY=:6" >> $GITHUB_ENV
+        echo "LANG=en_US.UTF-8" >> $GITHUB_ENV
+        echo "UserNM=nm --quiet" >> $GITHUB_ENV
+
+# Needed for e.g. 'GRaNIE'
+    - name: Free extra disk space for BioConductor
+      if: ${{ github.repository == 'r-universe/bioc' || github.repository == 'r-universe/bioc-release' }}
+      shell: bash
+      run: rm -Rf /host/usr/share/dotnet /host/usr/local/lib/android
+
+    - name: Get source package
+      # Local change: pinned, and by id: a name can be taken over by another job of the run
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        artifact-ids: ${{inputs.source-artifact}}
+        path: .

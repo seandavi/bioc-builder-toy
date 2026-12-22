@@ -1,0 +1,99 @@
+"""python3 scripts/test_resolve.py: resolve.py and source_checkout.sh on a local git repository."""
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+import resolve
+from resolve import Refused
+
+URL = resolve.URL
+resolve.URL = re.compile(r"/.*")  # the repository here is a local directory
+HERE = Path(__file__).parent
+
+
+def refused(why, *args, **kwargs):
+    try:
+        resolve.resolve(*args, **kwargs)
+    except Refused as e:
+        assert why in str(e) and "\n" not in str(e), e
+    else:
+        raise AssertionError(f"not refused: {args} {kwargs}")
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    repo = f"{tmp}/demo"
+
+    def git(*args):
+        return subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x@x", *args], cwd=repo, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(description, **files):
+        for name, text in {"DESCRIPTION": description, **files}.items():
+            path = Path(repo, name.replace("__", "/"))
+            path.parent.mkdir(exist_ok=True)
+            path.unlink(missing_ok=True)
+            path.write_bytes(text.encode()) if isinstance(text, str) else path.symlink_to(text)
+        git("add", "-A")
+        git("commit", "-qm", "x")
+        return git("rev-parse", "HEAD")
+
+    os.mkdir(repo)
+    git("init", "-q", "-b", "devel")
+    git("config", "uploadpack.allowAnySHA1InWant", "true")
+    plain = commit("Package: demo\nVersion: 1.2.3\nTitle: x\n  Version: 9.9\n\nVersion: 2.0\n")
+    compiled = commit("Package: demo\nVersion: 1.2.4\nOS_type: unix\n", src__a="int x;", sub__DESCRIPTION="Package: sub\nVersion: 0.1\n")
+
+    # a branch, a sha on a branch, a subdirectory, another universe
+    r = resolve.resolve(repo, "devel")
+    assert (r["sha"], r["package"], r["version"], r["ostype"], r["compiled"]) == (compiled, "demo", "1.2.4", "unix", "yes")
+    assert (r["r"], r["r_line"], r["universe"], r["sourcepkg"]) == ("devel", "4.7", "bioc", "demo_1.2.4.tar.gz")
+    r = resolve.resolve(repo, plain, "RELEASE_3_24")
+    assert (r["sha"], r["version"], r["compiled"], r["r"], r["branch"]) == (plain, "1.2.3", "", "release", "RELEASE_3_24")
+    assert resolve.resolve(repo, "devel", subdir="sub", universe="mine")["package"] == "sub"
+    assert resolve.resolve(repo, "devel", universe="mine")["universe"] == "mine"
+
+    # a full sha is that commit, even when a branch has its name; and a longer ref does not stand in
+    git("branch", plain, compiled)
+    assert resolve.resolve(repo, plain, "devel")["sha"] == plain
+    git("update-ref", "refs/heads/x/refs/heads/RELEASE_3_24", plain)
+    refused("no branch RELEASE_3_24", repo, "RELEASE_3_24")
+
+    # only branches with a chosen R version
+    refused("has no R version here", repo, "main")
+    refused("has no R version here", repo, "RELEASE_3_25")
+    refused("has no R version here", repo, plain)
+    refused("has no R version here", repo, plain, "RELEASE_9_99")
+    refused("cannot fetch", repo, "0" * 40, "devel")
+    refused("no DESCRIPTION", repo, "devel", subdir="src")
+    for subdir in ("../x", "a/../../x", "/etc", "-x", "a//b", "a\nb", "a b", "$(id)"):
+        refused("subdir", repo, "devel", subdir=subdir)
+    refused("universe", repo, "devel", universe="x.evil.example/")
+
+    # a DESCRIPTION that would change an output, a file name or a command
+    for bad in ("Package: a/../b\nVersion: 1.0\n", "Package: demo;id\nVersion: 1.0\n", "Package: demo\n sha=1\nVersion: 1.0\n",
+                "Package: demo\nVersion: 1.0 $(id)\n", "Package: demo\nVersion: 1\n", "Version: 1.0\n",
+                "Package: demo\nPackage: other\nVersion: 1.0\n", "Package: demo\nVersion: 1.0\nOS_type: unix\n x=y\n"):
+        sha = commit(bad)
+        refused("DESCRIPTION has" if "other" in bad else "is not valid", repo, sha, "devel")
+    sha = commit(Path("/etc/hostname"))
+    refused("is not valid", repo, sha, "devel")  # a link's target is text, not followed
+
+    # source_checkout.sh: whole git_* fields are replaced, and only in the first record
+    sha = commit("\nPackage: demo\ngit_url: old\n  continued\n\tand again\nVersion: 1.0\ngit_branch:\n    old\nTitle: a\n  b\n\nOther: record\ngit_url: kept")
+    subprocess.run([HERE / "source_checkout.sh", repo, sha, "devel", f"{tmp}/out"], check=True)
+    day = git("log", "-1", "--date=short", "--format=%cd")
+    assert Path(tmp, "out", "DESCRIPTION").read_text() == (
+        f"Package: demo\nVersion: 1.0\nTitle: a\n  b\ngit_url: {repo}\ngit_branch: devel\n"
+        f"git_last_commit: {sha[:7]}\ngit_last_commit_date: {day}\n\nOther: record\ngit_url: kept\n")
+    wrong = subprocess.run([HERE / "source_checkout.sh", repo, "devel", "devel", f"{tmp}/out2"])
+    assert wrong.returncode, "only the exact commit is checked out"
+
+resolve.URL = URL
+for good in ("https://git.bioconductor.org/packages/BiocBaseUtils", "https://github.com/you/pkg.git"):
+    assert URL.fullmatch(good)
+for bad in ("http://github.com/you/pkg", "https://user:pw@github.com/you/pkg", "--upload-pack=x", "ext::sh -c id",
+            "https://github.com/you/..", "https://github.com/you/pkg\nx", "https://x.org/a?b", "file:///etc", "https://x.org/a;id"):
+    refused("repository", bad, "devel")
+print("ok")

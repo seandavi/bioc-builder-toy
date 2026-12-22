@@ -1,117 +1,233 @@
 #!/usr/bin/env python3
-"""Write build record v2 (record.json) for one run of build-package.yml.
+"""Write build record v2 (record.json) for one attempt of a build-package.yml run, and stage the
+package files it names.
 
-Usage: record.py CONTEXT_JSON JOBS_NDJSON ARTIFACTS_NDJSON ARTIFACT_DIR > record.json
+Usage: CONTEXT=... GH_TOKEN=... record.py OUT
 
-CONTEXT_JSON is the run and source context the summary job knows (see build-package.yml).
-JOBS_NDJSON and ARTIFACTS_NDJSON are this run's jobs and artifacts from the GitHub API, one
-object per line. ARTIFACT_DIR holds the run's downloaded artifacts, one directory per artifact.
+CONTEXT is JSON: `builder`, `repository`, `ref`, `subdir`, and `resolved`, the outputs of resolve.py.
+Writes OUT/record.json and OUT/files/<artifact>/<file>.
 
-Every job reports through a step named "Conclude: {config}: {R version}: {verdict}: {artifact id}",
-r-universe's convention, which docker.yml follows too. Every package artifact carries a
-pkgdata.txt (FILE, TARGET, DISTRO, CHECKSTATUS, and IMAGE for docker builds). The registry
-copies each file named here out of its artifact and refuses the record on a sha256 mismatch.
-Schema: seandavi/bioc-infrastructure#288.
+A job that ran package code may upload anything, under any name. So what a job is (config, platform,
+R line, image, distribution) comes from its name and `resolved`, which package code cannot change,
+and from an artifact comes one file, of one exact name, copied out of the zip without unpacking it.
+From the job itself come three claims, in its step "Conclude: {config}: {R version}: {verdict}:
+{artifact id}" (r-universe's convention, docker.yml's too): the R version and the artifact id are
+checked here, the verdict cannot be.
+
+Anything that does not fit raises Rejected: the summary job fails and no record is written. Only a
+source job that failed makes a `failed:source` record. Schema: seandavi/bioc-infrastructure#288.
 """
+import datetime
 import hashlib
 import json
+import os
 import re
+import stat
+import subprocess
 import sys
-import tarfile
+import tempfile
+import time
+import zipfile
 from pathlib import Path
 
-CONCLUDE = re.compile(r"^Conclude: (?P<config>[^:]+): (?P<r>[^:]*): (?P<verdict>[^:]*):\s*(?P<artifact>\d*)\s*$")
-ARCHES = ("x86_64", "arm64")
+CONCLUDE = re.compile(r"Conclude: (?P<config>[^:]+): (?P<r>\d+\.\d+\.\d+)?: "
+                      r"(?P<verdict>OK|NOTE|WARNING|ERROR|FAILURE|FAIL): *(?P<artifact>\d*) *", re.A)
+PACKAGE_FILE = re.compile(r"\.(tar\.\w+|tgz|zip)$", re.I)
+MAX_BYTES = 1 << 30  # of an artifact or a package file; the registry has its own, lower limit
+CLOCKS = datetime.timedelta(minutes=1)  # GitHub's job and artifact times may disagree by this much
 
 
-def ndjson(path):
-    return [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+class Rejected(Exception):
+    pass
 
 
-def pkgdata(d):
-    """pkgdata.txt is shell assignments, KEY='value'."""
-    f = d / "pkgdata.txt"
-    if not f.exists():
+def expected(run):
+    """Name of each job that reports -> what this workflow, not the job, says about it."""
+    if not run.get("package"):
         return {}
-    return {k: v.strip("'\"") for k, _, v in (l.partition("=") for l in f.read_text().splitlines()) if k}
+    stem, r, branch = f"{run['package']}_{run['version']}", run["r"], run["branch"]
+    base = {"image": run["image"], "distro": run["distro"]}
+    docker = json.loads(run.get("images") or "{}")
+    jobs = {
+        "build / source": {**base, "config": "source", "artifact": "package-source", "file": f"{stem}.tar.gz"},
+        "build / bioc-checks": {**base, "config": "bioc-checks", "artifact": "bioc-checks", "file": None},
+    }
+    for arch, machine in (("x86_64", "x86_64-pc-linux-gnu"), ("arm64", "aarch64-unknown-linux-gnu")):
+        linux = {"os": "linux", "arch": arch, "file": f"{stem}_R_{machine}.tar.gz"}
+        for name, job in (
+            (f"build / linux-{r}-{arch}", {**base, **linux}),
+            (f"docker / docker-{branch}-{arch}", {**base, **linux, "image": docker.get(arch)}),
+            (f"build / windows-{r}-{arch}", {"os": "windows", "arch": arch, "file": f"{stem}.zip", "distro": "windows"}),
+            (f"build / macos-{r}-{arch}", {"os": "macos", "arch": arch, "file": f"{stem}.tgz", "distro": "macos"}),
+        ):
+            config = name.split(" / ")[1]
+            jobs[name] = {"image": None, **job, "config": config, "artifact": f"package-{config}"}
+    return jobs
 
 
-def file_facts(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return {"file": path.name, "sha256": h.hexdigest(), "size_bytes": path.stat().st_size}
+def conclusion(job, want, r_line):
+    """What the job says about itself: (R version, verdict, artifact id), each None when it does not say."""
+    steps = [s["name"] for s in job.get("steps") or [] if s["name"].startswith("Conclude")]
+    if not steps:  # the job was lost before it could
+        return None, None, None
+    said = CONCLUDE.fullmatch(steps[0])
+    if len(steps) != 1 or not said or said["config"] != want["config"]:
+        raise Rejected(f"{job['name']}: cannot read {steps!r}")
+    if said["r"] and not said["r"].startswith(f"{r_line}."):
+        raise Rejected(f"{job['name']}: ran R {said['r']}, not {r_line}")
+    return said["r"], said["verdict"], said["artifact"] or None
 
 
-def description(tarball):
-    """Package and Version from the source tarball's DESCRIPTION."""
-    with tarfile.open(tarball) as t:
-        m = next(m for m in t.getmembers() if re.fullmatch(r"[^/]+/DESCRIPTION", m.name))
-        text = t.extractfile(m).read().decode("utf-8", "replace")
-    fields = dict(re.findall(r"^(Package|Version):\s*(\S+)", text, re.M))
-    return fields.get("Package"), fields.get("Version")
+def when(text):
+    return datetime.datetime.fromisoformat(text)
 
 
-def record(ctx, jobs, artifacts, adir):
-    names = {str(a["id"]): a for a in artifacts}
-    out_jobs = []
+def claimed(job, want, id, artifacts):
+    """The artifact a job says it made, if it can have made it."""
+    a = next((a for a in artifacts if str(a["id"]) == id), None)
+    if not a or a.get("expired"):
+        raise Rejected(f"{job['name']}: this run has no artifact {id}")
+    if a["name"] != want["artifact"]:
+        raise Rejected(f"{job['name']}: artifact {id} is {a['name']!r}, not {want['artifact']}")
+    if not when(job["started_at"]) - CLOCKS <= when(a["created_at"]) <= when(job["completed_at"]) + CLOCKS:
+        raise Rejected(f"{job['name']}: artifact {id} was not made while the job ran")
+    return a
+
+
+def take(archive, wanted, directory):
+    """Copy the package file `wanted` from an artifact's zip into directory; None if there is no
+    package file. Nothing else is read, but a zip that holds anything odd is refused whole."""
+    with zipfile.ZipFile(archive) as z:
+        entries = z.infolist()
+        for e in entries:
+            if e.filename.startswith("/") or ".." in re.split(r"[/\\]", e.filename):
+                raise Rejected(f"{e.filename!r} is outside its artifact")
+            if stat.S_IFMT(e.external_attr >> 16) not in (0, stat.S_IFREG, stat.S_IFDIR):
+                raise Rejected(f"{e.filename!r} is not a regular file")
+        found = [e for e in entries if PACKAGE_FILE.search(e.filename)]
+        if not found:
+            return None
+        if [e.filename for e in found] != [wanted]:
+            raise Rejected(f"has {[e.filename for e in found]!r}, not just {wanted}")
+        if found[0].file_size > MAX_BYTES:
+            raise Rejected(f"{wanted} is too large")
+        directory.mkdir(parents=True)
+        digest, size = hashlib.sha256(), 0
+        with z.open(found[0]) as src, open(directory / wanted, "xb") as out:  # reads file_size bytes at most
+            while chunk := src.read(1 << 20):
+                out.write(chunk)
+                digest.update(chunk)
+                size += len(chunk)
+    return {"file": wanted, "sha256": digest.hexdigest(), "size_bytes": size}
+
+
+def record(ctx, attempts, artifacts, files, fetch):
+    """The record of the last attempt. `attempts` has the jobs of each attempt, the first one's
+    first; fetch(artifact) gives the path of an artifact's zip."""
+    run, this = ctx["resolved"], len(attempts)
+    jobs = [j for j in attempts[-1] if j.get("conclusion") != "skipped" and j["name"] not in ("summary", "push")]
+    if len({j["name"] for j in jobs}) != len(jobs):
+        raise Rejected("two jobs have the same name")
+    want_by_name = expected(run)
+    out_jobs, tarball, binaries = [], None, []
     for j in jobs:
-        if j.get("conclusion") == "skipped" or j["name"] == "summary":
-            continue
-        c = next((m.groupdict() for s in j.get("steps") or [] if (m := CONCLUDE.match(s["name"]))), None)
-        a = names.get(c["artifact"]) if c and c["artifact"] else None
+        want = want_by_name.get(j["name"])  # none for resolve: recorded, but it reports nothing
+        r_version, verdict, id = conclusion(j, want, run["r_line"]) if want else (None, None, None)
+        # A re-run of failed jobs lists the others again, with new ids but the times they really ran
+        attempt = next(n for n, before in enumerate(attempts, 1)
+                       if any((b["name"], b["started_at"]) == (j["name"], j["started_at"]) for b in before))
+        origin = {"attempt": attempt, "inherited": attempt < this}
+        artifact = facts = None
+        if id:
+            a = claimed(j, want, id, artifacts)
+            if want["file"]:
+                try:
+                    facts = take(fetch(a), want["file"], files / a["name"])
+                except (Rejected, zipfile.BadZipFile) as e:
+                    raise Rejected(f"{j['name']}: artifact {id}: {e}")
+            # digest is GitHub's, of the zip; file and sha256 are the package file's, null without one
+            artifact = {"id": a["id"], "name": a["name"], "digest": a.get("digest"), **origin,
+                        "file": facts and facts["file"], "sha256": facts and facts["sha256"]}
         out_jobs.append({
-            "job_id": j["id"], "name": j["name"], "conclusion": j.get("conclusion"),
+            "job_id": j["id"], "name": j["name"], "conclusion": j.get("conclusion"), **origin,
             "started_at": j.get("started_at"), "completed_at": j.get("completed_at"),
-            "runner": j.get("runner_name"), "labels": j.get("labels"),
-            # null when the job has no Conclude step (resolve): recorded, never guessed
-            "config": c and c["config"], "r_version": c and c["r"] or None, "verdict": c and c["verdict"],
-            # digest is GitHub's, of the zip; file and sha256 (of the package file) are filled below,
-            # and stay null for an artifact with no package file (bioc-checks)
-            "artifact": a and {"id": a["id"], "name": a["name"], "digest": a.get("digest"),
-                               "file": None, "sha256": None},
+            "runner": j.get("runner_name"), "labels": j.get("labels"), "image": want and want["image"],
+            "config": want and want["config"], "r_version": r_version, "verdict": verdict, "artifact": artifact,
         })
-    by_artifact = {j["artifact"]["name"]: j for j in out_jobs if j["artifact"]}
-
-    tarball, binaries = None, []
-    for d in sorted(p for p in Path(adir).iterdir() if p.is_dir() and p.name.startswith("package-")):
-        pd = pkgdata(d)
-        f = d / pd.get("FILE", "")
-        if not pd.get("FILE") or not f.is_file():
+        if not facts:
             continue
-        facts = {**file_facts(f), "artifact": d.name}
-        if d.name in by_artifact:  # #288: a job's artifact names the package file in it, with sha256
-            by_artifact[d.name]["artifact"].update(file=facts["file"], sha256=facts["sha256"])
-        if pd.get("TARGET") == "source":
+        facts = {**facts, "artifact": artifact["name"], "artifact_id": artifact["id"], **origin}
+        if want["config"] == "source":
             tarball = facts
-            continue
-        j = by_artifact.get(d.name, {})
-        arch = (j.get("config") or "").rsplit("-", 1)[-1]
-        binaries.append({
-            **facts, "os": pd.get("TARGET"), "distro": pd.get("DISTRO") or None,
-            "arch": arch if arch in ARCHES else None, "config": j.get("config"),
-            "r_version": j.get("r_version"), "check": pd.get("CHECKSTATUS") or j.get("verdict"),
-            "job_id": j.get("job_id"), "image": pd.get("IMAGE") or None,
-        })
+        else:
+            binaries.append({**facts, **{k: want[k] for k in ("os", "distro", "arch", "config", "image")},
+                             "r_version": r_version, "check": verdict, "job_id": j["id"]})
 
-    package, version = description(Path(adir) / tarball["artifact"] / tarball["file"]) if tarball else (
-        ctx.get("package") or None, ctx.get("version") or None)
+    by_name = {j["name"]: j for j in out_jobs}
+    resolve, source = by_name.get("resolve"), by_name.get("build / source")
     if tarball:
-        for b in binaries:  # every binary in this run is built from this run's source tarball
+        status = "ok"
+        for b in binaries:  # every platform's job was given this run's source artifact, by id
             b["source_sha256"] = tarball["sha256"]
-    status = "ok" if tarball else ("failed:resolve" if not ctx["source"].get("commit") else "failed:source")
+    elif resolve and resolve["conclusion"] != "success":
+        status = "failed:resolve"
+    elif source and source["conclusion"] != "success" and source["verdict"] != "OK" and not binaries:
+        status = "failed:source"
+    else:
+        raise Rejected("there is no source package, and no failed source job to explain that")
     return {
-        "schema_version": "2",
-        "builder": ctx["builder"],
-        "package": package, "version": version, "status": status,
-        "source": ctx["source"], "bioc_branch": ctx["bioc_branch"], "universe": ctx.get("universe"),
+        "schema_version": "2", "builder": ctx["builder"],
+        "package": run.get("package") or None, "version": run.get("version") or None, "status": status,
+        "source": {"git_url": ctx["repository"], "ref": ctx["ref"], "branch": run.get("branch") or None,
+                   "commit": run.get("sha") or None, "subdir": ctx["subdir"]},
+        "bioc_branch": run.get("branch") or None, "universe": run.get("universe") or None,
         "tarball": tarball, "jobs": out_jobs, "binaries": binaries,
     }
 
 
+def gh(path, *args, stdout=subprocess.PIPE):
+    for wait in (5, 20, None):
+        done = subprocess.run(["gh", "api", path, *args], stdout=stdout)
+        if done.returncode == 0:
+            return done.stdout
+        if wait:
+            time.sleep(wait)
+            if stdout != subprocess.PIPE:
+                stdout.seek(0)
+                stdout.truncate()
+    raise Rejected(f"GitHub did not give {path}")
+
+
+def main(out):
+    ctx = json.loads(os.environ["CONTEXT"])
+    api = f"repos/{ctx['builder']['gh_repo']}/actions"
+    run = f"{api}/runs/{ctx['builder']['run_id']}"
+
+    def listing(path, key):
+        return [json.loads(line) for line in gh(path, "--paginate", "--jq", f".{key}[] | tojson").splitlines()]
+
+    attempts = [listing(f"{run}/attempts/{n}/jobs?per_page=100", "jobs") for n in range(1, ctx["builder"]["run_attempt"] + 1)]
+    artifacts = listing(f"{run}/artifacts?per_page=100", "artifacts")
+    with tempfile.TemporaryDirectory() as tmp:
+
+        def fetch(a):
+            if a["size_in_bytes"] > MAX_BYTES:
+                raise Rejected("is too large")
+            path = Path(tmp, str(a["id"]))
+            with open(path, "wb") as f:
+                gh(f"{api}/artifacts/{a['id']}/zip", stdout=f)
+            with open(path, "rb") as f:
+                if f"sha256:{hashlib.file_digest(f, 'sha256').hexdigest()}" != a.get("digest"):
+                    raise Rejected("is not the zip GitHub has a digest of")
+            return path
+
+        rec = record(ctx, attempts, artifacts, Path(out, "files"), fetch)
+    Path(out).mkdir(exist_ok=True)
+    Path(out, "record.json").write_text(json.dumps(rec, indent=2) + "\n")
+
+
 if __name__ == "__main__":
-    ctx_path, jobs_path, artifacts_path, adir = sys.argv[1:5]
-    rec = record(json.loads(Path(ctx_path).read_text()), ndjson(jobs_path), ndjson(artifacts_path), adir)
-    json.dump(rec, sys.stdout, indent=2)
-    print()
+    try:
+        main(sys.argv[1])
+    except Rejected as e:
+        sys.exit(f"::error::no build record: {e}")

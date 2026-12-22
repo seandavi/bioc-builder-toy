@@ -1,73 +1,198 @@
-"""python3 scripts/test_record.py: record.py on a synthetic run (a source, an r-universe Linux
-binary, a docker binary) and on a run whose source build failed."""
+"""python3 scripts/test_record.py: record.py on synthetic runs: a good build, a failed one, a
+re-run, and artifacts and jobs that lie."""
+import copy
+import hashlib
 import io
-import tarfile
+import json
+import os
+import stat
 import tempfile
+import zipfile
 from pathlib import Path
 
-from record import record
+import record as script
+from record import Rejected, record
+
+BASE, DOCKER = "base@sha256:b", {"x86_64": "bioc@sha256:x", "arm64": "bioc@sha256:a"}
+CTX = {
+    "builder": {"gh_repo": "o/toy", "run_id": 7, "run_attempt": 1}, "repository": "https://x.org/demo", "ref": "devel", "subdir": "",
+    "resolved": {"sha": "a" * 40, "branch": "devel", "package": "demo", "version": "1.2.3", "r": "devel", "r_line": "4.7",
+                 "image": BASE, "distro": "resolute", "universe": "bioc", "images": json.dumps(DOCKER)},
+}
+SOURCE, WINDOWS = "demo_1.2.3.tar.gz", "demo_1.2.3.zip"
+LINUX, ARM = "demo_1.2.3_R_x86_64-pc-linux-gnu.tar.gz", "demo_1.2.3_R_aarch64-unknown-linux-gnu.tar.gz"
+at = lambda hour, minute=0: f"2026-12-21T{hour:02}:{minute:02}:00Z"
 
 
-def artifact(adir, name, file, pkgdata, data=b"x"):
-    d = Path(adir) / name
-    d.mkdir()
-    (d / file).write_bytes(data)
-    (d / "pkgdata.txt").write_text("".join(f"{k}='{v}'\n" for k, v in {"FILE": file, **pkgdata}.items()))
+def job(id, name, conclude=None, conclusion="success", hour=1):
+    steps = [{"name": "Set up job"}, *([{"name": f"Conclude: {conclude}"}] if conclude else [])]
+    return {"id": id, "name": name, "conclusion": conclusion, "steps": steps, "started_at": at(hour), "completed_at": at(hour, 30)}
 
 
-def source_tarball():
+def artifact(id, name, files, hour=1):
+    """(what the API lists, the zip); files are name -> bytes, or (name, bytes, unix mode)."""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as t:
-        desc = b"Package: demo\nVersion: 1.2.3\nTitle: x\n"
-        info = tarfile.TarInfo("demo/DESCRIPTION")
-        info.size = len(desc)
-        t.addfile(info, io.BytesIO(desc))
-    return buf.getvalue()
+    with zipfile.ZipFile(buf, "w") as z:
+        for f in files.items() if isinstance(files, dict) else files:
+            info = zipfile.ZipInfo(f[0])
+            info.external_attr = (f[2] if len(f) > 2 else stat.S_IFREG | 0o644) << 16
+            z.writestr(info, f[1])
+    return {"id": id, "name": name, "digest": "sha256:zip", "created_at": at(hour, 10)}, buf.getvalue()
 
 
-def job(id, name, conclude=None):
-    steps = [{"name": f"Conclude: {conclude}"}] if conclude else []
-    return {"id": id, "name": name, "conclusion": "success", "steps": steps}
-
-
-CTX = {"builder": {"gh_repo": "o/toy"}, "source": {"commit": "abc"}, "bioc_branch": "devel"}
 JOBS = [
     job(1, "resolve"),
-    job(2, "build / Source pkg and vignettes", "source: 4.6.2: OK: 10"),
-    job(3, "build / R-release for Linux", "linux-release-x86_64: 4.6.2: NOTE: 11"),
-    job(4, "docker / bioconductor_docker:devel arm64", "docker-devel-arm64: 4.6.2: OK: 12"),
-    job(5, "build / R-devel for Windows", "windows-devel-x86_64: 4.7.0: FAIL: "),
-    {"id": 6, "name": "build / R-release for Wasm", "conclusion": "skipped"},
-    job(7, "summary"),
+    job(2, "build / source", "source: 4.7.0: OK: 10"),
+    job(3, "build / linux-devel-x86_64", "linux-devel-x86_64: 4.7.0: NOTE: 11"),
+    job(4, "docker / docker-devel-arm64", "docker-devel-arm64: 4.7.0: OK: 12"),
+    job(5, "build / windows-devel-x86_64", "windows-devel-x86_64: : FAIL: ", "failure"),
+    job(6, "build / macos-${{ inputs.r }}-${{ matrix.arch }}", conclusion="skipped"),
+    job(7, "build / bioc-checks", "bioc-checks: 4.7.0: ERROR: 13", "failure"),
+    job(8, "summary"),
+    job(9, "push"),
 ]
-ARTIFACTS = [{"id": 10, "name": "package-source"}, {"id": 11, "name": "package-linux-release-x86_64"},
-             {"id": 12, "name": "package-docker-devel-arm64"}]
+ARTIFACTS = {
+    10: artifact(10, "package-source", {SOURCE: b"source", "build.log": b""}),
+    # what it says about itself is false, and not read
+    11: artifact(11, "package-linux-devel-x86_64", {LINUX: b"linux", "pkgdata.txt": b"TARGET='source'\nIMAGE='evil'\nDISTRO='noble'\n",
+                                                    "demo.Rcheck/00check.log": b""}),
+    12: artifact(12, "package-docker-devel-arm64", {ARM: b"docker"}),
+    13: artifact(13, "bioc-checks", {"output.log": b""}),
+}
 
-with tempfile.TemporaryDirectory() as adir:
-    artifact(adir, "package-source", "demo_1.2.3.tar.gz", {"TARGET": "source"}, source_tarball())
-    artifact(adir, "package-linux-release-x86_64", "demo_1.2.3_R_x86_64-pc-linux-gnu.tar.gz",
-             {"TARGET": "linux", "DISTRO": "resolute", "CHECKSTATUS": "NOTE"})
-    artifact(adir, "package-docker-devel-arm64", "demo_1.2.3_R_aarch64-unknown-linux-gnu.tar.gz",
-             {"TARGET": "linux", "DISTRO": "noble", "CHECKSTATUS": "OK", "IMAGE": "img@sha256:d"})
-    r = record(CTX, JOBS, ARTIFACTS, adir)
 
+def run(jobs=JOBS, change={}, ctx=CTX, before=()):
+    """The record of a run with some jobs or artifacts replaced, and the staged files' content."""
+    jobs = [change.get(j["id"], j) for j in jobs]
+    made = {**ARTIFACTS, **{k: v for k, v in change.items() if isinstance(v, tuple)}}
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+
+        def fetch(a):
+            (tmp / str(a["id"])).write_bytes(made[a["id"]][1])
+            return tmp / str(a["id"])
+
+        rec = record(ctx, [*before, jobs], [listed for listed, _ in made.values()], tmp / "files", fetch)
+        staged = {str(p.relative_to(tmp / "files")): p.read_bytes() for p in (tmp / "files").rglob("*") if p.is_file()}
+        assert not any(p.is_symlink() for p in tmp.rglob("*"))
+        return rec, staged
+
+
+def rejected(why, **kwargs):
+    try:
+        run(**kwargs)
+    except Rejected as e:
+        assert why in str(e) and "\n" not in str(e), e
+    else:
+        raise AssertionError(f"not rejected: {why}")
+
+
+# a good build
+r, staged = run()
 assert (r["package"], r["version"], r["status"]) == ("demo", "1.2.3", "ok"), r
-assert [j["job_id"] for j in r["jobs"]] == [1, 2, 3, 4, 5], "skipped and summary jobs are left out"
-resolve, _, _, _, win = r["jobs"]
-assert resolve["config"] is None and resolve["verdict"] is None, "no Conclude step: nothing guessed"
-assert win["verdict"] == "FAIL" and win["artifact"] is None
-linux, docker = sorted(r["binaries"], key=lambda b: b["artifact"], reverse=True)
-assert linux["config"] == "linux-release-x86_64" and linux["arch"] == "x86_64" and linux["image"] is None
-assert docker["config"] == "docker-devel-arm64" and docker["arch"] == "arm64" and docker["distro"] == "noble"
-assert docker["image"] == "img@sha256:d" and docker["job_id"] == 4
-assert all(b["source_sha256"] == r["tarball"]["sha256"] for b in r["binaries"])
-src_job, linux_job, docker_job = r["jobs"][1:4]
-assert src_job["artifact"]["sha256"] == r["tarball"]["sha256"] and src_job["artifact"]["file"] == "demo_1.2.3.tar.gz"
-assert linux_job["artifact"]["sha256"] == linux["sha256"] and docker_job["artifact"]["sha256"] == docker["sha256"]
+assert [j["job_id"] for j in r["jobs"]] == [1, 2, 3, 4, 5, 7], "skipped, summary and push jobs are left out"
+resolve, source, linux, docker, windows, checks = r["jobs"]
+assert (resolve["config"], resolve["verdict"], resolve["image"]) == (None, None, None), "resolve reports nothing"
+assert (windows["verdict"], windows["r_version"], windows["artifact"], windows["image"]) == ("FAIL", None, None, None)
+assert checks["verdict"] == "ERROR" and checks["artifact"]["id"] == 13 and checks["artifact"]["sha256"] is None
+assert [j["image"] for j in r["jobs"]] == [None, BASE, BASE, DOCKER["arm64"], None, BASE]
+assert staged == {f"package-source/{SOURCE}": b"source", f"package-linux-devel-x86_64/{LINUX}": b"linux",
+                  f"package-docker-devel-arm64/{ARM}": b"docker"}
+sha = lambda b: hashlib.sha256(b).hexdigest()
+assert r["tarball"] == {"file": SOURCE, "sha256": sha(b"source"), "size_bytes": 6, "artifact": "package-source",
+                        "artifact_id": 10, "attempt": 1, "inherited": False}
+assert [(b["config"], b["os"], b["arch"], b["distro"], b["image"], b["check"], b["job_id"], b["sha256"]) for b in r["binaries"]] == [
+    ("linux-devel-x86_64", "linux", "x86_64", "resolute", BASE, "NOTE", 3, sha(b"linux")),
+    ("docker-devel-arm64", "linux", "arm64", "resolute", DOCKER["arm64"], "OK", 4, sha(b"docker"))]
+assert all(b["source_sha256"] == sha(b"source") for b in r["binaries"])
+assert source["artifact"]["file"] == SOURCE and linux["artifact"]["sha256"] == sha(b"linux")
 
-with tempfile.TemporaryDirectory() as adir:
-    failed = record({**CTX, "package": "demo"}, JOBS[:2], [], adir)
-    assert failed["status"] == "failed:source" and failed["tarball"] is None and failed["package"] == "demo"
-    unresolved = record({**CTX, "source": {"commit": ""}}, [], [], adir)
-    assert unresolved["status"] == "failed:resolve"
+# a failed source job makes a failed build's record; anything else without a source package makes none
+failed = job(2, "build / source", "source: 4.7.0: ERROR: 10", "failure")
+r, staged = run([JOBS[0], failed], {10: artifact(10, "package-source", {"build.log": b"x"})})
+assert (r["status"], r["tarball"], r["package"], staged) == ("failed:source", None, "demo", {})
+assert run([JOBS[0], job(2, "build / source", None, "failure")])[0]["status"] == "failed:source", "a lost runner"
+unresolved = {**CTX, "resolved": {}}
+r, _ = run([job(1, "resolve", None, "failure")], ctx=unresolved)
+assert (r["status"], r["source"]["commit"], r["package"]) == ("failed:resolve", None, None)
+rejected("no source package", change={10: artifact(10, "package-source", {"build.log": b""})})
+rejected("no source package", jobs=[JOBS[0]])
+rejected("no source package", jobs=[JOBS[0], job(2, "build / source", "source: 4.7.0: OK: ", "failure")])
+
+# a re-run of failed jobs: attempt 2 lists the others again under new ids, with their own times
+again = [{**copy.deepcopy(j), "id": j["id"] + 100} for j in JOBS]
+again[4] = job(105, "build / windows-devel-x86_64", "windows-devel-x86_64: 4.7.0: OK: 14", hour=3)
+second = {**CTX, "builder": {**CTX["builder"], "run_attempt": 2}}
+new = {14: artifact(14, "package-windows-devel-x86_64", {WINDOWS: b"windows"}, hour=3)}
+r, staged = run(again, new, second, [JOBS])
+assert [(j["job_id"], j["attempt"], j["inherited"]) for j in r["jobs"]] == [
+    (101, 1, True), (102, 1, True), (103, 1, True), (104, 1, True), (105, 2, False), (107, 1, True)]
+assert (r["tarball"]["attempt"], r["tarball"]["inherited"]) == (1, True) and r["jobs"][1]["artifact"]["inherited"]
+assert [(b["config"], b["attempt"], b["inherited"]) for b in r["binaries"]][2] == ("windows-devel-x86_64", 2, False)
+assert staged[f"package-windows-devel-x86_64/{WINDOWS}"] == b"windows"
+# the job made nothing this time: its earlier binary, still in the run, is not used
+again[2] = job(103, "build / linux-devel-x86_64", "linux-devel-x86_64: 4.7.0: FAIL: ", "failure", hour=3)
+r, staged = run(again, new, second, [JOBS])
+assert "linux-devel-x86_64" not in [b["config"] for b in r["binaries"]] and f"package-linux-devel-x86_64/{LINUX}" not in staged
+again[2] = job(103, "build / linux-devel-x86_64", "linux-devel-x86_64: 4.7.0: OK: 11", hour=3)
+rejected("not made while the job ran", jobs=again, change=new, ctx=second, before=[JOBS])
+
+# artifacts that are not what their job should have made
+bad = lambda files: {11: artifact(11, "package-linux-devel-x86_64", files)}
+rejected("outside its artifact", change=bad({LINUX: b"x", "../../record.json": b"x"}))
+rejected("outside its artifact", change=bad({f"../package-source/{LINUX}": b"x"}))
+rejected("outside its artifact", change=bad({"/etc/passwd": b"x"}))
+rejected("not a regular file", change=bad([(LINUX, b"/etc/passwd", stat.S_IFLNK | 0o777)]))
+rejected("not a regular file", change=bad([(LINUX, b"x"), ("logs", b"/", stat.S_IFLNK | 0o777)]))
+rejected("not just", change=bad({LINUX: b"x", ARM: b"x"}))  # an extra package file
+rejected("not just", change=bad({LINUX: b"x", SOURCE: b"x"}))  # a second source
+rejected("not just", change=bad({SOURCE: b"x"}))
+rejected("not just", change=bad({f"sub/{LINUX}": b"x"}))
+rejected("not just", change=bad({LINUX.replace("demo", "other"): b"x"}))
+rejected("not just", change=bad({LINUX.replace("1.2.3", "1.2.4"): b"x"}))
+rejected("File is not a zip", change={11: (ARTIFACTS[11][0], b"junk")})
+
+# jobs that claim what is not theirs
+says = lambda text: {3: job(3, "build / linux-devel-x86_64", text)}
+rejected("not package-linux-devel-x86_64", change=says("linux-devel-x86_64: 4.7.0: OK: 10"))  # the source, as a binary
+rejected("has no artifact", change=says("linux-devel-x86_64: 4.7.0: OK: 99"))
+rejected("cannot read", change=says("source: 4.7.0: OK: 11"))
+rejected("cannot read", change=says("linux-devel-x86_64: 4.7.0: OK: 11: OK: 12"))
+rejected("cannot read", change=says("linux-devel-x86_64: 4.7.0: PERFECT: 11"))
+rejected("ran R 4.6.2, not 4.7", change=says("linux-devel-x86_64: 4.6.2: OK: 11"))
+rejected("the same name", jobs=[*JOBS, JOBS[1]])  # two sources
+
+# the whole script, with a `gh` that answers from files: a download that fails, or is not what GitHub
+# listed, leaves no record; it is not taken for a failed build
+script.time.sleep = lambda seconds: None
+FAKE_GH = """#!/bin/sh
+case "$2" in
+  */attempts/1/jobs*) cat "$FAKE/jobs" ;;
+  */runs/7/artifacts*) cat "$FAKE/artifacts" ;;
+  */artifacts/*/zip) f="${2%/zip}"; cat "$FAKE/${f##*/}" ;;
+esac
+"""
+for broken in (None, "missing", "changed"):
+    with tempfile.TemporaryDirectory() as tmp:
+        listed = [{**a, "size_in_bytes": len(z), "digest": f"sha256:{sha(z)}"} for a, z in ARTIFACTS.values()]
+        lines = lambda items: "".join(json.dumps(i) + "\n" for i in items)
+        for name, data in {"gh": FAKE_GH, "jobs": lines(JOBS), "artifacts": lines(listed)}.items():
+            Path(tmp, name).write_text(data)
+        for id, (_, z) in ARTIFACTS.items():
+            Path(tmp, str(id)).write_bytes(z)
+        Path(tmp, "gh").chmod(0o755)
+        if broken == "missing":
+            Path(tmp, "10").unlink()
+        if broken == "changed":
+            Path(tmp, "10").write_bytes(ARTIFACTS[11][1])
+        os.environ.update(FAKE=tmp, CONTEXT=json.dumps(CTX), PATH=f"{tmp}:{os.environ['PATH']}")
+        out = Path(tmp, "out")
+        try:
+            script.main(out)
+        except Rejected as e:
+            assert broken and {"missing": "did not give", "changed": "digest"}[broken] in str(e), e
+            assert not (out / "record.json").exists()
+        else:
+            assert not broken and json.loads((out / "record.json").read_text())["status"] == "ok"
+            assert (out / "files" / "package-source" / SOURCE).read_bytes() == b"source"
 print("ok")
