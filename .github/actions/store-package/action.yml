@@ -1,0 +1,61 @@
+inputs:
+  name:
+    required: true
+  overwrite:
+    default: false
+  JOB_STATUS: 
+    description: 'Build success status'
+  DISTRO: 
+    description: 'Name of operating system'
+  FILE: 
+    description: 'Filename to upload'
+  TARGET: 
+    description: 'One of source, win, mac, wasm'
+  CHECKSTATUS:
+    description: 'Output status of CMD-check'
+outputs:
+  artifact-id:
+    description: 'ID of uploaded artifact'
+    value: ${{steps.upload.outputs.artifact-id}}
+  artifact-url:
+    description: 'Download URL for artifact'
+    value: ${{steps.upload.outputs.artifact-url}}
+
+runs:
+  using: "composite"
+  steps: 
+    - shell: bash
+      run: |
+        echo "JOB_STATUS='${{ inputs.JOB_STATUS }}'" > pkgdata.txt
+        echo "DISTRO='${{ inputs.DISTRO }}'" >> pkgdata.txt
+        echo "FILE='${{ inputs.FILE }}'" >> pkgdata.txt
+        echo "TARGET='${{ inputs.TARGET }}'" >> pkgdata.txt
+        echo "CHECKSTATUS='${{ inputs.CHECKSTATUS }}'" >> pkgdata.txt
+        echo "STOREDATE=$(date '+%Y%m%d')" >> pkgdata.txt
+
+    - shell: bash
+      run: |
+        if [ "$PKGTYPE" = "data" ]; then
+          MAXSIZE="1000M"
+        else
+          MAXSIZE="100M"
+        fi
+        if [ -n "$(find "${{ inputs.FILE }}" -prune -size +$MAXSIZE)" ]; then
+          echo "File ${{ inputs.FILE }} is larger than $MAXSIZE. This is not allowed"
+          exit 1
+        fi
+
+    - name: "Save source package"
+      id: upload
+      uses: actions/upload-artifact@v7
+      with:
+        name:  ${{ inputs.name }}
+        path: |
+          ${{ inputs.FILE }}
+          pkgdata.txt
+          build.log
+          *.Rcheck/00install.out
+          *.Rcheck/00check.log
+          *.Rcheck/**/*.fail
+          *.Rcheck/**/*.Rout
+        overwrite: ${{ inputs.overwrite }}
