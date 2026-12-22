@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { isLost, isNewer, jobVerdict, judgeRun, percentile, stageCells, stagesOf, whyBuild, type GithubJob, type Job } from "../src/decide.ts";
+import { holdUntil, isLost, isNewer, jobVerdict, judgeRun, percentile, stageCells, stagesOf, whyBuild, type GithubJob, type Job } from "../src/decide.ts";
 
 const githubJob = (over: Partial<GithubJob>): GithubJob => ({
   id: 1, run_id: 1, run_attempt: 1, name: "build / linux-release-x86_64", status: "completed", conclusion: "success",
@@ -76,17 +76,18 @@ test("judging a run", () => {
   assert.equal(judgeRun("failure", [job(source), job(linux, bad)]), "failed");
   assert.equal(judgeRun("failure", [job(source), job(linux, { ...bad, lost: 1 })]), "infrastructure", "a lost Linux runner");
   assert.equal(judgeRun("failure", [job(source), job(windows, { ...bad, lost: 1 })]), "infrastructure");
-  assert.equal(judgeRun("failure", [job(source, bad), job(linux, { ...bad, lost: 1 })]), "failed", "a real error is not retried");
+  assert.equal(judgeRun("failure", [job(source, bad), job(linux, { ...bad, lost: 1 })]), "failed", "a real error counts for more than a lost machine");
   assert.equal(judgeRun("startup_failure", []), "infrastructure");
   assert.equal(judgeRun("cancelled", [job(source, { conclusion: "cancelled", lost: 1 })]), "infrastructure");
   assert.equal(judgeRun("failure", [job("resolve", bad)]), "infrastructure");
   assert.equal(judgeRun("failure", [job(source), job("summary", { ...bad, lost: 1 })]), "failed", "delivery is not a reason to rebuild");
   assert.equal(judgeRun("failure", [job(linux, { ...bad, lost: 1 }), job(linux, { ...bad, run_attempt: 2 })]), "failed", "the latest attempt counts");
   assert.equal(judgeRun("failure", [job(source), job(linux), job(bioccheck, bad)]), "passed", "BiocCheck is advisory");
-  assert.equal(judgeRun("failure", [job(source), job(linux), job(bioccheck, { ...bad, lost: 1 })]), "passed", "and not worth a retry");
+  assert.equal(judgeRun("failure", [job(source), job(linux), job(bioccheck, { ...bad, lost: 1 })]), "passed", "also when its machine was lost");
   assert.equal(judgeRun("failure", [job(source), job(linux, bad), job(bioccheck, bad)]), "failed");
   assert.equal(judgeRun("failure", [job(source), job(linux, { ...bad, lost: 1 }), job(bioccheck, bad)]), "infrastructure");
   assert.equal(judgeRun("cancelled", [job(source), job(bioccheck, { conclusion: "cancelled", lost: 1 })]), "infrastructure", "a cancelled run did not pass");
+  for (const conclusion of ["cancelled", "stale", "startup_failure"]) assert.equal(judgeRun(conclusion, [job(source), job(bioccheck, bad)]), "infrastructure", `BiocCheck excuses only a failure, not ${conclusion}`);
 });
 
 test("cells: the worst job shows, and stages that will not run say so", () => {
@@ -110,4 +111,14 @@ test("percentiles", () => {
   assert.equal(percentile([], 50), null);
   assert.equal(percentile([1, 2, 3, 4], 50), 2);
   assert.equal(percentile([1, 2, 3, 4], 90), 4);
+});
+
+test("how long GitHub wants to be left alone", () => {
+  const until = (status: number, headers: Record<string, string>) => holdUntil({ status, headers: new Headers(headers) }, 1_000_000);
+  assert.equal(until(200, { "x-ratelimit-remaining": "12", "x-ratelimit-reset": "2000" }), null);
+  assert.equal(until(403, {}), null);
+  assert.equal(until(403, { "retry-after": "60" }), 1_060_000);
+  assert.equal(until(403, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "2000" }), 2_000_000);
+  assert.equal(until(429, {}), 1_060_000);
+  assert.equal(until(403, { "retry-after": "999999999" }), 1_000_000 + 24 * 3600_000, "a day at most");
 });

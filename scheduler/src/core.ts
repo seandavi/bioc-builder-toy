@@ -5,10 +5,11 @@
 // Everything that reads git, queues or dispatches runs under one lock, so an old answer can never
 // overwrite a newer one. Webhook events do not take the lock: anything that awaits must re-read its row.
 import {
-  DELIVERY_GRACE, STREAMS, isLost, isNewer, jobVerdict, judgeRun, nextReceiptCheck,
+  DELIVERY_GRACE, STREAMS, holdUntil, isLost, isNewer, jobVerdict, judgeRun, nextReceiptCheck,
   percentile, stageCells, statusRank, whyBuild,
   type GithubJob, type Job, type Mode, type Reason, type Stream, type Verdict,
 } from "./decide.ts";
+import { migrate, type Sql, type Value } from "./schema.ts";
 import { NoSuchRepository, isPackageName, parseBranchHeads, parseFeed, parseManifest, parseVersions } from "./sources.ts";
 
 export const REPO = "seandavi/bioc-builder-toy";
@@ -51,65 +52,26 @@ const DISPATCH_TIMEOUT = 20 * SECOND;
 const DISPATCH_GRACE = 10 * MINUTE;
 /** Pages of 100 runs searched for it, all started since the dispatch. */
 const SEARCH_PAGES = 5;
+/** How long a build under review keeps its slot after the dispatch: the time limits of the workflow's jobs add up to 6.5 hours. */
+const REVIEW_SLOT = 7 * HOUR;
+/** Before asking git again, when it could not confirm the head of a queued build. */
+const HEAD_AGAIN = FEED_EVERY;
 /** Ask GitHub about a run that no webhook has mentioned for this long. */
 const FOLLOW_EVERY = 10 * MINUTE;
-/** Wait after a run ends for job events still on their way. */
-const SETTLE_AFTER = MINUTE;
-/** A run whose jobs GitHub will not list is given up on after this long, without a retry. */
-const SETTLE_BY = DAY;
+/** No more follow-up is begun in a tick after this long; the rest waits for the next one. */
+const FOLLOW_FOR = 45 * SECOND;
+/** Wait after a run ends before asking for its jobs and its receipt. */
+const JUDGE_AFTER = MINUTE;
+/** A run whose jobs GitHub has not listed in full by then has the result "unknown". */
+const JUDGE_BY = DAY;
 
 /** The trial's limit on what may be dispatched at all. */
 export const MAX_BUILD_LIST = 20;
 
 // History is kept for a year, and never more rows than this. build_keys, which prevents repeated
-// builds, is separate and does not depend on it.
+// builds, is separate and never pruned.
 const KEEP = 365 * DAY;
 export const KEEP_ROWS = { decisions: 50_000, commits: 50_000, attempts: 5_000, jobs: 5_000 };
-
-const SCHEMA = [
-  `CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
-  // The watch list: which streams' manifests name the package.
-  `CREATE TABLE IF NOT EXISTS packages (package TEXT PRIMARY KEY, devel INTEGER NOT NULL, release INTEGER NOT NULL)`,
-  // last_sha and last_epoch: the key last acted on (attempt, would-build, or the baseline).
-  `CREATE TABLE IF NOT EXISTS heads (package TEXT, branch TEXT, sha TEXT NOT NULL, seen_at INTEGER NOT NULL,
-     last_sha TEXT NOT NULL, last_epoch INTEGER NOT NULL, PRIMARY KEY (package, branch)) WITHOUT ROWID`,
-  // Commits seen since the baseline, with the time each signal first showed them. is_head: git
-  // confirmed it as a branch head (0: the feed named it, but the head was another commit).
-  `CREATE TABLE IF NOT EXISTS commits (id INTEGER PRIMARY KEY, package TEXT NOT NULL, stream TEXT NOT NULL,
-     branch TEXT NOT NULL, sha TEXT NOT NULL, subject TEXT, committed_at INTEGER, first_signal TEXT NOT NULL,
-     first_at INTEGER NOT NULL, feed_at INTEGER, sweep_at INTEGER, is_head INTEGER NOT NULL, UNIQUE (package, branch, sha))`,
-  `CREATE INDEX IF NOT EXISTS commits_at ON commits (first_at)`,
-  `CREATE TABLE IF NOT EXISTS decisions (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL,
-     package TEXT, stream TEXT, branch TEXT, sha TEXT, epoch INTEGER, reason TEXT, signal TEXT, detail TEXT)`,
-  `CREATE INDEX IF NOT EXISTS decisions_kind ON decisions (kind, at)`,
-  `CREATE INDEX IF NOT EXISTS decisions_package ON decisions (package, id)`,
-  // At most one automatic build of a key, and one more after an infrastructure failure: the primary
-  // key is what enforces it. claim: auto, retry, or would (a dry run's would-build).
-  `CREATE TABLE IF NOT EXISTS build_keys (package TEXT, branch TEXT, sha TEXT, epoch INTEGER, claim TEXT, at INTEGER NOT NULL,
-     PRIMARY KEY (package, branch, sha, epoch, claim)) WITHOUT ROWID`,
-  // One row per attempt. state: queued -> dispatching -> running -> finished, or superseded; from
-  // dispatching to review when GitHub never said whether a run started. claim: the attempt's row in
-  // build_keys, given back if it is superseded; null for a build asked for by hand.
-  // next_check: when followAttempts() has something to do for the row; what depends on the state.
-  `CREATE TABLE IF NOT EXISTS attempts (id TEXT PRIMARY KEY, package TEXT NOT NULL, stream TEXT NOT NULL,
-     branch TEXT NOT NULL, sha TEXT NOT NULL, epoch INTEGER NOT NULL, reason TEXT NOT NULL, claim TEXT, retry_of TEXT,
-     state TEXT NOT NULL, queued_at INTEGER NOT NULL, dispatched_at INTEGER, run_id INTEGER, run_attempt INTEGER,
-     run_status TEXT, started_at INTEGER, finished_at INTEGER, conclusion TEXT, settled INTEGER NOT NULL DEFAULT 0,
-     verdict TEXT, detail TEXT, delivery TEXT, delivered_at INTEGER, next_check INTEGER)`,
-  `CREATE INDEX IF NOT EXISTS attempts_state ON attempts (state, queued_at)`,
-  `CREATE INDEX IF NOT EXISTS attempts_run ON attempts (run_id)`,
-  `CREATE INDEX IF NOT EXISTS attempts_check ON attempts (next_check)`,
-  `CREATE INDEX IF NOT EXISTS attempts_finished ON attempts (finished_at)`,
-  `CREATE INDEX IF NOT EXISTS attempts_package ON attempts (package, stream)`,
-  // By run id, not attempt id: a job event may arrive before its run is known to be ours.
-  `CREATE TABLE IF NOT EXISTS jobs (job_id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, run_attempt INTEGER NOT NULL,
-     name TEXT NOT NULL, status TEXT NOT NULL, conclusion TEXT, started_at INTEGER, completed_at INTEGER,
-     lost INTEGER NOT NULL, verdict TEXT, seen_at INTEGER NOT NULL)`,
-  `CREATE INDEX IF NOT EXISTS jobs_run ON jobs (run_id)`,
-];
-
-type Value = string | number | null;
-export type Sql = (query: string, ...args: Value[]) => Record<string, any>[];
 
 export interface Deps {
   sql: Sql;
@@ -138,8 +100,6 @@ const DEFAULTS: Settings = {
   versions: { devel: "3.25", release: "3.24" },
 };
 
-type Claim = "auto" | "retry";
-
 interface Attempt {
   id: string;
   package: string;
@@ -148,8 +108,6 @@ interface Attempt {
   sha: string;
   epoch: number;
   reason: Reason;
-  claim: Claim | null;
-  retry_of: string | null;
   state: "queued" | "dispatching" | "review" | "running" | "finished" | "superseded";
   queued_at: number;
   dispatched_at: number | null;
@@ -159,8 +117,7 @@ interface Attempt {
   started_at: number | null;
   finished_at: number | null;
   conclusion: string | null;
-  settled: number;
-  verdict: Verdict | "dispatch-error" | null;
+  verdict: Verdict | "unknown" | "dispatch-error" | "closed" | null;
   detail: string | null;
   delivery: "pending" | "delivered" | "undelivered" | null;
   delivered_at: number | null;
@@ -182,7 +139,8 @@ export interface GithubRun {
   updated_at: string;
 }
 
-type Signal = "feed" | "sweep" | "manual";
+/** What found a commit. dispatch: the look at the branch just before a build is sent. */
+type Signal = "feed" | "sweep" | "manual" | "dispatch";
 type Wanted = Pick<Attempt, "package" | "stream" | "branch" | "sha" | "epoch" | "reason"> & { signal?: Signal };
 
 /** Whether a run is one this scheduler could have started: exactly this workflow, dispatched on main. */
@@ -232,7 +190,9 @@ export class SchedulerCore {
     if (this.buildList.size > MAX_BUILD_LIST) {
       this.listProblem = `build-list.json names ${this.buildList.size} packages and the limit is ${MAX_BUILD_LIST}: nothing is dispatched.`;
     }
-    for (const statement of SCHEMA) this.sql(statement);
+    migrate(this.sql);
+    // A deploy may have taken packages off the build list.
+    this.supersedeStale();
   }
 
   // ---- Stored values ----
@@ -258,8 +218,15 @@ export class SchedulerCore {
   private jobs(runId: number | null): Job[] {
     return runId === null ? [] : (this.sql("SELECT * FROM jobs WHERE run_id = ? ORDER BY job_id", runId) as unknown as Job[]);
   }
+  /** Slots taken. A build under review may be running, so it counts until no run could last any longer. */
   private activeCount(): number {
-    return this.sql("SELECT count(*) AS n FROM attempts WHERE state IN ('dispatching', 'running')")[0]!.n;
+    return this.sql("SELECT count(*) AS n FROM attempts WHERE state IN ('dispatching', 'running') OR (state = 'review' AND dispatched_at > ?)",
+      this.deps.now() - REVIEW_SLOT)[0]!.n;
+  }
+  /** GitHub has asked for a pause, or refused the credential. */
+  private hold(): { until: number; message: string } | null {
+    const hold = this.get<{ until: number; message: string }>("github_hold");
+    return hold && hold.until > this.deps.now() ? hold : null;
   }
 
   private log(kind: string, about: Partial<Wanted> & { detail?: string }) {
@@ -313,9 +280,12 @@ export class SchedulerCore {
   nextDue(): number {
     const now = this.deps.now();
     const due = [this.get<number>("next_config") ?? 0, this.get<number>("next_feed") ?? 0, this.get<number>("next_sweep") ?? 0];
-    const check = this.sql("SELECT min(next_check) AS t FROM attempts WHERE next_check IS NOT NULL")[0]!.t;
+    // A queued build whose wait is over is due only if it can be sent.
+    const check = this.sql("SELECT min(next_check) AS t FROM attempts WHERE state <> 'queued' OR next_check > ?", now)[0]!.t;
     if (check !== null) due.push(check);
-    if (this.nextToDispatch()) due.push(this.get<{ until: number }>("dispatch_hold")?.until ?? 0);
+    const hold = this.hold();
+    if (hold) due.push(hold.until);
+    if (this.nextToDispatch()) due.push(now);
     return Math.max(now, Math.min(...due));
   }
 
@@ -344,7 +314,7 @@ export class SchedulerCore {
     this.put("published_versions", versions);
   }
 
-  /** Bound what is stored, by age and by count. The keys that prevent repeated builds have their own rule. */
+  /** Bound the history, by age and by count. The keys that prevent repeated builds stay. */
   private prune(now: number) {
     const keep = (table: string, rows: number, at: string, where = "1") => {
       this.sql(`DELETE FROM ${table} WHERE ${where} AND (${at} < ? OR rowid NOT IN (SELECT rowid FROM ${table} WHERE ${where} ORDER BY ${at} DESC LIMIT ?))`, now - KEEP, rows);
@@ -356,9 +326,6 @@ export class SchedulerCore {
     const orphan = "run_id NOT IN (SELECT run_id FROM attempts WHERE run_id IS NOT NULL)";
     this.sql(`DELETE FROM jobs WHERE ${orphan} AND seen_at < ?`, now - 2 * DAY);
     keep("jobs", KEEP_ROWS.jobs, "seen_at", orphan);
-    // A key of an earlier epoch can never be wanted again: epochs only go up.
-    for (const stream of STREAMS) this.sql("DELETE FROM build_keys WHERE branch = ? AND epoch < ?", this.branch(stream), this.settings.epoch[stream]);
-    this.sql("DELETE FROM build_keys WHERE branch NOT IN (?, ?) AND at < ?", this.branch("devel"), this.branch("release"), now - 90 * DAY);
   }
 
   private async refreshManifest() {
@@ -534,7 +501,7 @@ export class SchedulerCore {
     });
     const bad = failed.length > batch.length / 2;
     if (bad && first && sweep.failures + 1 < SWEEP_TRIES) {
-      this.put("sweep", { ...sweep, failures: sweep.failures + 1 });
+      this.put("sweep", { ...sweep, found: sweep.found + found, failures: sweep.failures + 1 });
       this.put("next_sweep", now + 10 * MINUTE);
       throw new Error(`git.bioconductor.org failed for ${failed.length} of ${batch.length} packages (${problem}); the sweep tries them again in 10 minutes`);
     }
@@ -611,36 +578,28 @@ export class SchedulerCore {
     this.sql("UPDATE heads SET last_sha = ?, last_epoch = ? WHERE package = ? AND branch = ?", head.sha, epoch, pkg, branch);
     const dropped = this.supersedeStale(pkg, stream);
     const about: Wanted = { package: pkg, stream, branch, sha: head.sha, epoch, reason, ...(signal && { signal }) };
+    const sent = this.sql("SELECT 1 FROM build_keys WHERE package = ? AND branch = ? AND sha = ? AND epoch = ? AND claim = 'auto'", pkg, branch, head.sha, epoch).length;
     if (settings.mode === "dry-run" || !this.buildList.has(pkg)) {
       // Recorded only if live mode would build it: not a key that was built before, nor one already recorded.
-      const built = this.sql("SELECT 1 FROM build_keys WHERE package = ? AND branch = ? AND sha = ? AND epoch = ? AND claim = 'auto'", pkg, branch, head.sha, epoch).length;
-      if (!built && this.claim(about, "would")) this.log("would-build", about);
-      return;
+      if (!sent && this.claim(about, "would")) this.log("would-build", about);
     }
-    const claimed = this.claim(about, "auto");
     // A build asked for by hand and not yet started follows the head: it was for "the current commit".
-    if (dropped.some((a) => a.reason === "manual")) this.enqueue({ ...about, reason: "manual" }, claimed ? "auto" : null);
-    else if (claimed) this.enqueue(about, "auto");
-    else {
-      // The head went back to a commit that was tried before. Only a retry it never got is left to do.
-      const last = this.sql(
-        "SELECT * FROM attempts WHERE package = ? AND branch = ? AND sha = ? AND epoch = ? AND state = 'finished' ORDER BY queued_at DESC LIMIT 1", pkg, branch, head.sha, epoch)[0] as Attempt | undefined;
-      if (last?.verdict === "infrastructure" || last?.verdict === "dispatch-error") this.retryOnce(last);
-    }
+    else if (dropped.some((a) => a.reason === "manual")) this.enqueue({ ...about, reason: "manual" });
+    else if (!sent) this.enqueue(about);
   }
 
-  /** Take the only automatic build (or retry, or would-build record) there is for a key. False if it is gone. */
-  private claim(key: Pick<Attempt, "package" | "branch" | "sha" | "epoch">, claim: Claim | "would"): boolean {
+  /** Take the only automatic build (or would-build record) there is for a key. False if it is gone. */
+  private claim(key: Pick<Attempt, "package" | "branch" | "sha" | "epoch">, claim: "auto" | "would"): boolean {
     return this.sql("INSERT INTO build_keys VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING claim",
       key.package, key.branch, key.sha, key.epoch, claim, this.deps.now()).length === 1;
   }
 
-  private enqueue(about: Wanted, claim: Claim | null, retryOf: string | null = null): string {
+  private enqueue(about: Wanted): string {
     // Also the build's correlation id: it comes back in brackets at the end of the run's title.
     const id = `${about.package}-${about.sha.slice(0, 8)}-${crypto.randomUUID().slice(0, 8)}`;
     this.sql(
-      "INSERT INTO attempts (id, package, stream, branch, sha, epoch, reason, claim, retry_of, state, queued_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
-      id, about.package, about.stream, about.branch, about.sha, about.epoch, about.reason, claim, retryOf, this.deps.now(),
+      "INSERT INTO attempts (id, package, stream, branch, sha, epoch, reason, state, queued_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
+      id, about.package, about.stream, about.branch, about.sha, about.epoch, about.reason, this.deps.now(),
     );
     this.log("queued", { ...about, detail: id });
     return id;
@@ -658,9 +617,10 @@ export class SchedulerCore {
     return null;
   }
 
-  /** Drop the queued attempts of a package that are no longer what is wanted. */
-  private supersedeStale(pkg: string, stream: Stream): Attempt[] {
-    return (this.sql("SELECT * FROM attempts WHERE package = ? AND stream = ? AND state = 'queued'", pkg, stream) as unknown as Attempt[]).filter((att) => {
+  /** Drop the queued attempts, of one package or of all, that are no longer what is wanted. */
+  private supersedeStale(pkg: string | null = null, stream: Stream | null = null): Attempt[] {
+    const queued = this.sql("SELECT * FROM attempts WHERE state = 'queued' AND package = coalesce(?, package) AND stream = coalesce(?, stream)", pkg, stream);
+    return (queued as unknown as Attempt[]).filter((att) => {
       const why = this.stale(att);
       if (why) this.supersede(att, why);
       return why;
@@ -669,35 +629,42 @@ export class SchedulerCore {
 
   private supersede(old: Attempt, detail: string) {
     this.sql("UPDATE attempts SET state = 'superseded', next_check = NULL WHERE id = ?", old.id);
-    // It never started, so its key may be wanted again later.
-    if (old.claim) this.sql("DELETE FROM build_keys WHERE package = ? AND branch = ? AND sha = ? AND epoch = ? AND claim = ?", old.package, old.branch, old.sha, old.epoch, old.claim);
     this.log("superseded", { ...old, detail });
   }
 
   // ---- Dispatch ----
 
   /**
-   * The next queued attempt that may start now. One run at a time per package and stream; and a key
-   * under review waits for a person, because a run for it may exist.
+   * The next queued attempt that may start now. One run at a time per package and branch; one under
+   * review may be running, so it holds back everything for its package and branch until a person resolves it.
    */
   private nextToDispatch(): Attempt | null {
     const { mode, paused, max_active } = this.settings;
-    if (mode !== "live" || this.listProblem || !this.deps.githubToken || this.activeCount() >= max_active) return null;
+    if (mode !== "live" || this.listProblem || !this.deps.githubToken || this.hold() || this.activeCount() >= max_active) return null;
     return (this.sql(
-      `SELECT * FROM attempts q WHERE state = 'queued' ${paused ? "AND reason = 'manual'" : ""}
-         AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.package = q.package AND a.stream = q.stream
-           AND (a.state IN ('dispatching', 'running') OR (a.state = 'review' AND a.sha = q.sha AND a.epoch = q.epoch)))
-       ORDER BY reason <> 'manual', queued_at LIMIT 1`)[0] as Attempt) ?? null;
+      `SELECT * FROM attempts q WHERE state = 'queued' AND coalesce(next_check, 0) <= ? ${paused ? "AND reason = 'manual'" : ""}
+         AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.package = q.package AND a.branch = q.branch AND a.state IN ('dispatching', 'review', 'running'))
+       ORDER BY reason <> 'manual', queued_at LIMIT 1`, this.deps.now())[0] as Attempt) ?? null;
   }
 
   private async dispatchQueue() {
-    if ((this.get<{ until: number }>("dispatch_hold")?.until ?? 0) > this.deps.now()) return;
-    // Settings are read again for every dispatch: "dry-run" must stop the rest of the queue.
-    for (let next = this.nextToDispatch(); next; next = this.nextToDispatch()) {
-      // Checked here once more, with nothing awaited before the request leaves.
-      const why = this.stale(next);
-      if (why) this.supersede(next, why);
-      else if (!(await this.dispatch(next))) return;
+    const next = () => (this.supersedeStale(), this.nextToDispatch());
+    for (let att = next(); att; att = next()) {
+      let head: string | undefined;
+      let trouble = `git shows no branch ${att.branch}`;
+      try {
+        head = (await this.branchHeads(att.package)).get(att.branch);
+      } catch (e) {
+        trouble = errorText(e);
+      }
+      if (!head) {
+        this.sql("UPDATE attempts SET next_check = ?, detail = ? WHERE id = ? AND state = 'queued'", this.deps.now() + HEAD_AGAIN, trouble, att.id);
+        return; // the others get their turn in the next tick, so that a dead server cannot hold up this one
+      }
+      this.observeHead(att.package, att.stream, head, "dispatch");
+      // Meanwhile the head, the settings or the slots may have changed: only what is still next goes out,
+      // and nothing is awaited between this check and the state "dispatching".
+      if (next()?.id === att.id) await this.dispatch(att);
     }
   }
 
@@ -705,9 +672,11 @@ export class SchedulerCore {
    * Start one run. The row says "dispatching" before the request leaves, so whatever happens
    * next (a timeout, an eviction), the only way on is to look for the run by its id.
    */
-  private async dispatch(att: Attempt): Promise<boolean> {
+  private async dispatch(att: Attempt) {
     const now = this.deps.now();
-    this.sql("UPDATE attempts SET state = 'dispatching', dispatched_at = ?, next_check = ? WHERE id = ? AND state = 'queued'", now, now + MINUTE, att.id);
+    const claimed = this.claim(att, "auto");
+    if (!claimed && att.reason !== "manual") return this.supersede(att, "this commit was already sent once");
+    this.sql("UPDATE attempts SET state = 'dispatching', dispatched_at = ?, detail = NULL, next_check = ? WHERE id = ?", now, now + MINUTE, att.id);
     this.changed();
     let res: Response;
     let body: any;
@@ -718,48 +687,39 @@ export class SchedulerCore {
       }, DISPATCH_TIMEOUT);
       body = await res.json().catch(() => null);
     } catch {
-      return true; // no answer: it may have started; reconcile() finds out
+      return; // no answer: it may have started; reconcile() finds out
     }
     if (res.ok) {
-      this.sql("DELETE FROM kv WHERE key = 'dispatch_hold'");
       this.log("dispatched", { ...att, detail: att.id });
       // The answer names the run. Without that (an older API's 204), reconcile() finds it.
       if (Number.isSafeInteger(body?.workflow_run_id)) this.adopt(att.id, body.workflow_run_id);
-      return true;
+      return;
     }
-    if (res.status >= 500 || res.status === 408) return true;
+    if (res.status >= 500 || res.status === 408) return;
     // GitHub refused, so nothing started.
     const detail = `GitHub refused the dispatch: ${res.status} ${String(body?.message ?? "").slice(0, 150)}`.trim();
     if ([401, 403, 404, 429].includes(res.status)) {
       // The credential or a rate limit, not this build: keep the queue as it is and wait.
       this.sql("UPDATE attempts SET state = 'queued', dispatched_at = NULL, next_check = NULL WHERE id = ? AND state = 'dispatching'", att.id);
-      this.put("dispatch_hold", { until: this.deps.now() + 10 * MINUTE, message: detail });
-      return false;
+      if (claimed) this.sql("DELETE FROM build_keys WHERE package = ? AND branch = ? AND sha = ? AND epoch = ? AND claim = 'auto'", att.package, att.branch, att.sha, att.epoch);
+      this.put("github_hold", { until: Math.max(this.deps.now() + 10 * MINUTE, this.hold()?.until ?? 0), message: detail });
+      return;
     }
-    this.dispatchFailed(att.id, detail);
-    return true;
-  }
-
-  /** No run started. `retry`: false when a person has decided what happens next. */
-  private dispatchFailed(id: string, detail: string, retry = true) {
-    this.sql("UPDATE attempts SET state = 'finished', finished_at = ?, settled = 1, verdict = 'dispatch-error', detail = ?, next_check = NULL WHERE id = ?", this.deps.now(), detail, id);
-    const att = this.attempt(id)!;
+    this.end(att.id, "dispatch-error", detail);
     this.log("dispatch-error", { ...att, detail });
-    if (retry) this.retryOnce(att);
   }
 
-  /** After an infrastructure failure: one more attempt for the key, unless something else is wanted by now. */
-  private retryOnce(att: Attempt) {
-    if (this.stale(att)) return;
-    if (this.sql("SELECT 1 FROM attempts WHERE package = ? AND stream = ? AND state IN ('queued', 'dispatching', 'running')", att.package, att.stream).length) return;
-    const { package: pkg, stream, branch, sha, epoch } = att;
-    if (this.claim(att, "retry")) this.enqueue({ package: pkg, stream, branch, sha, epoch, reason: "retry" }, "retry", att.id);
+  /** An attempt ends without a run that could be judged. */
+  private end(id: string, verdict: Attempt["verdict"], detail: string) {
+    this.sql("UPDATE attempts SET state = 'finished', finished_at = ?, verdict = ?, detail = ?, next_check = NULL WHERE id = ?", this.deps.now(), verdict, detail, id);
   }
 
   // ---- Following runs ----
 
-  private github(path: string, init: RequestInit = {}, timeout = 20 * SECOND): Promise<Response> {
-    return this.deps.fetch(`${API}${path}`, {
+  private async github(path: string, init: RequestInit = {}, timeout = 20 * SECOND): Promise<Response> {
+    const hold = this.hold();
+    if (hold) throw new Error(hold.message);
+    const res = await this.deps.fetch(`${API}${path}`, {
       ...init,
       headers: {
         accept: "application/vnd.github+json",
@@ -770,6 +730,9 @@ export class SchedulerCore {
       },
       signal: AbortSignal.timeout(timeout),
     });
+    const until = holdUntil(res, this.deps.now());
+    if (until) this.put("github_hold", { until, message: "it asked for a pause (rate limit)" });
+    return res;
   }
   private async githubJson(path: string): Promise<any> {
     const res = await this.github(path);
@@ -798,25 +761,22 @@ export class SchedulerCore {
       runId, this.deps.now() + FOLLOW_EVERY, id).length === 1;
   }
 
+  /** What GitHub says about a run, if it is news. A newer attempt of the same run starts the same build over. */
   private applyRun(id: string, run: GithubRun) {
     const att = this.attempt(id)!;
     const known = { run_attempt: att.run_attempt!, status: att.run_status! };
     if (!isNewer(run, known)) return;
     const now = this.deps.now();
     if (statusRank(run.status) < 2) {
-      // Re-run by a person: a retry that has not started would only repeat it.
-      for (const retry of this.sql("SELECT * FROM attempts WHERE retry_of = ? AND state = 'queued'", id) as unknown as Attempt[]) {
-        this.supersede(retry, "the first run was re-run on GitHub");
-      }
       this.sql(
         `UPDATE attempts SET state = 'running', run_attempt = ?, run_status = ?, started_at = ?, finished_at = NULL, conclusion = NULL,
-           verdict = NULL, settled = 0, delivery = NULL, delivered_at = NULL, next_check = ? WHERE id = ?`,
+           verdict = NULL, delivery = NULL, delivered_at = NULL, next_check = ? WHERE id = ?`,
         run.run_attempt, run.status, ms(run.run_started_at) ?? ms(run.created_at), now + FOLLOW_EVERY, id);
     } else {
       this.sql(
         `UPDATE attempts SET state = 'finished', run_attempt = ?, run_status = 'completed', started_at = ?, finished_at = ?, conclusion = ?,
-           verdict = NULL, settled = 0, delivery = 'pending', delivered_at = NULL, next_check = ? WHERE id = ?`,
-        run.run_attempt, ms(run.run_started_at) ?? ms(run.created_at), ms(run.updated_at) ?? now, run.conclusion, now + SETTLE_AFTER, id);
+           verdict = NULL, delivery = 'pending', delivered_at = NULL, next_check = ? WHERE id = ?`,
+        run.run_attempt, ms(run.run_started_at) ?? ms(run.created_at), ms(run.updated_at) ?? now, run.conclusion, now + JUDGE_AFTER, id);
     }
   }
 
@@ -837,10 +797,12 @@ export class SchedulerCore {
   }
 
   private async followAttempts() {
+    const start = this.deps.now();
     let failure: unknown;
-    // Ten a tick keeps an unauthenticated scheduler inside GitHub's 60 requests an hour.
-    for (const { id } of this.sql("SELECT id FROM attempts WHERE next_check <= ? ORDER BY next_check LIMIT 10", this.deps.now())) {
+    // Ten a tick keeps an unauthenticated scheduler inside GitHub's 60 requests an hour. Those with a slot go first.
+    for (const { id } of this.sql("SELECT id FROM attempts WHERE next_check <= ? AND state <> 'queued' ORDER BY state = 'finished', next_check LIMIT 10", start)) {
       const now = this.deps.now();
+      if (now - start > FOLLOW_FOR) break;
       const att = this.attempt(id)!; // a webhook may have moved it while the last one was checked
       // First, so that a failure waits; the branches below set the time that applies on success.
       this.sql("UPDATE attempts SET next_check = ? WHERE id = ?", now + (att.state === "dispatching" ? MINUTE : FOLLOW_EVERY), att.id);
@@ -848,9 +810,7 @@ export class SchedulerCore {
         if (att.state === "dispatching") await this.reconcile(att);
         else if (att.state === "review") await this.search(att);
         else if (att.state === "running") await this.refresh(att);
-        else if (att.state === "finished" && !att.settled) await this.settle(att);
-        else if (att.state === "finished") await this.checkReceipt(att);
-        else this.sql("UPDATE attempts SET next_check = NULL WHERE id = ?", att.id);
+        else await this.afterRun(att);
       } catch (e) {
         failure = e;
       }
@@ -902,13 +862,15 @@ export class SchedulerCore {
     const res = await this.github(`/runs/${att.run_id}`);
     if (res.status === 404) {
       // Deleted by a person: nothing left to follow, and it must not hold its slot forever.
-      this.sql("UPDATE attempts SET state = 'finished', finished_at = ?, settled = 1, verdict = 'failed', detail = 'the run was deleted on GitHub', next_check = NULL WHERE id = ?", this.deps.now(), att.id);
+      const detail = "the run was deleted on GitHub";
+      this.end(att.id, "unknown", detail);
+      this.log("finished", { ...att, detail: `unknown: ${detail} (${att.id})` });
       return;
     }
     if (!res.ok) throw new Error(`GitHub answered ${res.status} for run ${att.run_id}`);
     const run = (await res.json()) as GithubRun;
-    for (const job of await this.listJobs(run.id, run.run_attempt)) this.onJob(job);
-    this.onRun(run);
+    this.onRun(run); // before anything else can fail: a run that has ended gives its slot back
+    if (run.status !== "completed") for (const job of await this.listJobs(run.id, run.run_attempt)) this.onJob(job);
   }
 
   /**
@@ -916,49 +878,65 @@ export class SchedulerCore {
    * repeated under the new attempt as well, so this is the whole picture.
    */
   private async listJobs(runId: number, attempt: number): Promise<GithubJob[]> {
-    const all: GithubJob[] = [];
-    for (let page = 1; page <= 10; page++) {
+    const all = new Map<number, GithubJob>(); // by id: a page can repeat jobs of the one before
+    for (let page = 1; page <= 3; page++) {
       const { jobs, total_count } = (await this.githubJson(`/runs/${runId}/attempts/${attempt}/jobs?per_page=100&page=${page}`)) as { jobs: GithubJob[]; total_count: number };
-      all.push(...jobs);
-      if (all.length >= total_count) return all;
+      for (const job of jobs) all.set(job.id, job);
+      if (all.size >= total_count) return [...all.values()];
       if (!jobs.length) break;
     }
     throw new Error(`GitHub's job list for run ${runId} is incomplete`);
   }
 
-  /** A run ended: judge it by the full list of its jobs. Job events alone may be missing one that matters. */
-  private async settle(att: Attempt) {
-    let jobs: GithubJob[];
+  /** A run has ended and its slot is free. What is left: its verdict and the registry's receipt, neither waiting for the other. */
+  private async afterRun(att: Attempt) {
+    let failure: unknown;
+    if (att.verdict === null) await this.judge(att).catch((e) => (failure = e));
+    if (att.delivery !== "delivered") await this.checkReceipt(att);
+    const now = this.deps.now();
+    this.sql(`UPDATE attempts SET next_check = CASE WHEN verdict IS NULL THEN ? WHEN delivery = 'delivered' THEN NULL ELSE ? END
+       WHERE id = ? AND state = 'finished' AND run_attempt = ?`, now + FOLLOW_EVERY, nextReceiptCheck(now, att.finished_at!), att.id, att.run_attempt);
+    if (failure) throw failure;
+  }
+
+  /** Judge a run by the full list of its jobs. Job events alone may be missing one that matters. */
+  private async judge(att: Attempt) {
+    let jobs: GithubJob[] | null = null;
+    let trouble = "";
     try {
-      jobs = await this.listJobs(att.run_id!, att.run_attempt!);
-      if (jobs.some((j) => j.status !== "completed")) throw new Error(`GitHub still lists unfinished jobs for run ${att.run_id}`);
+      const listed = await this.listJobs(att.run_id!, att.run_attempt!);
+      if (listed.some((j) => j.status !== "completed")) throw new Error(`GitHub still lists unfinished jobs for run ${att.run_id}`);
+      jobs = listed;
     } catch (e) {
-      if (this.deps.now() - att.finished_at! < SETTLE_BY) throw e; // asked again in ten minutes
-      this.sql("UPDATE attempts SET settled = 1, verdict = 'failed', detail = ?, next_check = NULL WHERE id = ? AND state = 'finished' AND run_attempt = ?",
-        `not judged: ${errorText(e)}`, att.id, att.run_attempt);
-      return;
+      if (this.deps.now() - att.finished_at! < JUDGE_BY) throw e; // asked again in ten minutes
+      trouble = `: ${errorText(e)}`;
     }
     const current = this.attempt(att.id)!;
     if (current.state !== "finished" || current.run_attempt !== att.run_attempt) return; // re-run meanwhile
-    for (const job of jobs) this.storeJob(job);
-    const verdict = judgeRun(att.conclusion, this.jobs(att.run_id).filter((j) => j.run_attempt === att.run_attempt));
-    this.sql("UPDATE attempts SET settled = 1, verdict = ?, next_check = ? WHERE id = ?", verdict, this.deps.now(), att.id);
-    this.log("finished", { ...att, detail: `${verdict} (${att.id})` });
-    if (verdict === "infrastructure") this.retryOnce(att);
+    for (const job of jobs ?? []) this.storeJob(job);
+    const ids = new Set(jobs?.map((j) => j.id));
+    const verdict = jobs ? judgeRun(att.conclusion, this.sql("SELECT * FROM jobs WHERE run_id = ?", att.run_id).filter((j) => ids.has(j.job_id)) as unknown as Job[]) : "unknown";
+    this.sql("UPDATE attempts SET verdict = ? WHERE id = ?", verdict, att.id);
+    this.log("finished", { ...att, detail: `${verdict}${trouble} (${att.id})` });
   }
 
   /** Whether the registry has the build. This is only ever shown; nothing is decided from it. */
   private async checkReceipt(att: Attempt) {
-    const res = await this.deps.fetch(`${REGISTRY}/${att.run_id}-${att.run_attempt}`, { cache: "no-store", signal: AbortSignal.timeout(20 * SECOND) });
-    const status = res.ok ? ((await res.json().catch(() => null)) as { status?: string } | null)?.status : null;
-    const missing = res.ok || res.status === 404 ? "the registry has no receipt" : `the registry answered ${res.status}`;
+    let status: string | undefined;
+    let missing = "the registry has no receipt";
+    try {
+      const res = await this.deps.fetch(`${REGISTRY}/${att.run_id}-${att.run_attempt}`, { cache: "no-store", signal: AbortSignal.timeout(20 * SECOND) });
+      if (res.ok) status = ((await res.json().catch(() => null)) as { status?: string } | null)?.status;
+      else if (res.status !== 404) missing = `the registry answered ${res.status}`;
+    } catch {
+      missing = "the registry did not answer";
+    }
     const now = this.deps.now();
     const stored = status === "stored";
-    const detail = stored ? null : status === "incomplete" ? "the registry has the record but not every file" : missing;
     this.sql(
-      "UPDATE attempts SET delivery = ?, delivered_at = ?, detail = ?, next_check = ? WHERE id = ? AND state = 'finished' AND run_attempt = ?",
+      "UPDATE attempts SET delivery = ?, delivered_at = ?, detail = ? WHERE id = ? AND state = 'finished' AND run_attempt = ?",
       stored ? "delivered" : now - att.finished_at! > DELIVERY_GRACE ? "undelivered" : "pending",
-      stored ? now : null, detail, stored ? null : nextReceiptCheck(now, att.finished_at!), att.id, att.run_attempt);
+      stored ? now : null, stored ? null : status === "incomplete" ? "the registry has the record but not every file" : missing, att.id, att.run_attempt);
   }
 
   // ---- What a person may do ----
@@ -1001,7 +979,7 @@ export class SchedulerCore {
       this.put("settings", next);
       this.sql("DELETE FROM kv WHERE key IN ('sweep', 'feed_devel', 'feed_release')");
       this.sql("DELETE FROM heads WHERE branch NOT IN (?, ?)", this.branch("devel"), this.branch("release"));
-      for (const { package: pkg, stream } of this.sql("SELECT DISTINCT package, stream FROM attempts WHERE state = 'queued'")) this.supersedeStale(pkg, stream);
+      this.supersedeStale();
       this.put("next_sweep", 0);
       this.log("setting", { detail: `release ${release}, devel ${devel}` });
       this.changed();
@@ -1052,11 +1030,11 @@ export class SchedulerCore {
       let id: string | null = null;
       if (settings.mode === "dry-run") this.log("would-build", about);
       else {
-        const same = this.sql("SELECT id, state FROM attempts WHERE package = ? AND branch = ? AND sha = ? AND epoch = ? AND state IN ('queued', 'review') ORDER BY state DESC",
+        const unclear = this.sql("SELECT id FROM attempts WHERE state = 'review' AND package = ? AND branch = ?", pkg, about.branch)[0];
+        if (unclear) throw new Refused(409, `${unclear.id} may be running; resolve it first`);
+        const same = this.sql("UPDATE attempts SET reason = 'manual', next_check = NULL WHERE state = 'queued' AND package = ? AND branch = ? AND sha = ? AND epoch = ? RETURNING id",
           pkg, about.branch, sha, about.epoch)[0];
-        if (same?.state === "review") throw new Refused(409, `${same.id} may already be building this commit; resolve it first`);
-        if (same) this.sql("UPDATE attempts SET reason = 'manual' WHERE id = ?", same.id);
-        id = same?.id ?? this.enqueue(about, null);
+        id = same?.id ?? this.enqueue(about);
       }
       this.changed();
       return { sha, id };
@@ -1064,19 +1042,14 @@ export class SchedulerCore {
   }
 
   /** Decide about a dispatch that got no answer and showed no run, after looking on GitHub. */
-  resolveReview(id: unknown, action: unknown, runId: unknown): Promise<{ id: string; state: string; queued: string | null }> {
-    if (typeof id !== "string" || (action !== "adopt" && action !== "resend" && action !== "close")) {
-      throw new Refused(400, 'send {"id": "...", "action": "adopt", "run_id": 123}, or action "resend" or "close" if no run started');
+  resolveReview(id: unknown, action: unknown, runId: unknown): Promise<{ id: string; state: string }> {
+    if (typeof id !== "string" || (action !== "adopt" && action !== "close")) {
+      throw new Refused(400, 'send {"id": "...", "action": "adopt", "run_id": 123}, or action "close" if no run started');
     }
     return this.exclusive(async () => {
-      const waiting = () => {
-        const att = this.attempt(id);
-        if (!att) throw new Refused(404, "no such build");
-        if (att.state !== "review") throw new Refused(409, `${id} is ${att.state}, not waiting for review`);
-        return att;
-      };
-      waiting();
-      let queued: string | null = null;
+      const att = this.attempt(id);
+      if (!att) throw new Refused(404, "no such build");
+      if (att.state !== "review") throw new Refused(409, `${id} is ${att.state}, not waiting for review`);
       if (action === "adopt") {
         if (!Number.isSafeInteger(runId)) throw new Refused(400, "run_id is the number in the run's address on GitHub");
         let run: GithubRun;
@@ -1087,25 +1060,16 @@ export class SchedulerCore {
         }
         if (!isDispatchedBuild(run) || correlationId(run) !== id) throw new Refused(409, `run ${runId} is not the ${WORKFLOW} run of ${id} on ${REF}`);
         this.onRun(run);
-      } else {
-        const att = waiting();
-        this.dispatchFailed(id, "a person found that no run started", false);
-        const why = this.stale(att);
-        if (action === "resend" && !why) {
-          const { package: pkg, stream, branch, sha, epoch } = att;
-          queued = this.enqueue({ package: pkg, stream, branch, sha, epoch, reason: "manual" }, null);
-        }
-      }
-      this.log("resolved", { ...this.attempt(id)!, detail: `${action} (${id})` });
+      } else this.end(id, "closed", "a person found that no run started");
+      this.log("resolved", { ...att, detail: `${action} (${id})` });
       this.changed();
-      return { id, state: this.attempt(id)!.state, queued };
+      return { id, state: this.attempt(id)!.state };
     });
   }
 
   // ---- What the dashboard and the API show ----
 
   private alerts(settings: Settings): string[] {
-    const now = this.deps.now();
     const alerts: string[] = [];
     const published = this.get<Record<Stream, string>>("published_versions");
     if (published && STREAMS.some((s) => published[s] !== settings.versions[s])) {
@@ -1113,13 +1077,13 @@ export class SchedulerCore {
     }
     if (this.listProblem) alerts.push(this.listProblem);
     if (settings.mode === "live" && !this.deps.githubToken) alerts.push("Live mode, but there is no GitHub token: nothing can be dispatched.");
-    const hold = this.get<{ until: number; message: string }>("dispatch_hold");
-    if (hold && hold.until > now) alerts.push(`Dispatching waits: ${hold.message}`);
+    const hold = this.hold();
+    if (hold) alerts.push(`Nothing is asked of GitHub until ${new Date(hold.until).toISOString().slice(11, 16)} UTC: ${hold.message}`);
     const last = this.get<{ total: number; unread: string[] }>("last_sweep");
     if (last?.unread.length) {
       alerts.push(`The last sweep could not read ${last.unread.length} of ${last.total} packages, so their new commits may be missing: ${last.unread.slice(0, 5).join(", ")}${last.unread.length > 5 ? ", ..." : ""}.`);
     }
-    for (const { message } of Object.values(this.get<Record<string, { message: string }>>("problems") ?? {})) alerts.push(message);
+    for (const { message } of Object.values(this.get<Record<string, { message: string }>>("problems") ?? {})) if (message !== hold?.message) alerts.push(message);
     return alerts;
   }
 
@@ -1139,7 +1103,8 @@ export class SchedulerCore {
     });
     const withCells = (a: Attempt) => ({ ...shown(a), cells: stageCells(this.jobs(a.run_id), a.state === "finished") });
     const active = attempts("state IN ('dispatching', 'running') ORDER BY dispatched_at");
-    const reviewed = new Set(attempts("state = 'review'").map((a) => `${a.package} ${a.branch} ${a.sha} ${a.epoch}`));
+    const review = attempts("state = 'review' ORDER BY dispatched_at");
+    const same = (a: Attempt) => (b: Attempt) => b.package === a.package && b.branch === a.branch;
     return {
       status: {
         mode: settings.mode, paused: settings.paused, max_active: settings.max_active,
@@ -1166,14 +1131,15 @@ export class SchedulerCore {
         undelivered: count("attempts WHERE finished_at >= ? AND delivery = 'undelivered'", midnight),
       },
       inflight: active.map(withCells),
-      review: attempts("state = 'review' ORDER BY dispatched_at").map(shown),
+      review: review.map((a) => ({ ...shown(a), slot_until: a.dispatched_at! + REVIEW_SLOT })),
       queue: attempts("state = 'queued' ORDER BY reason <> 'manual', queued_at LIMIT 100").map((a) => ({
         ...shown(a),
         waits_for: settings.mode === "dry-run" ? "dry run"
-          : reviewed.has(`${a.package} ${a.branch} ${a.sha} ${a.epoch}`) ? "a person to review its first dispatch"
+          : review.some(same(a)) ? "a person to review this package's last dispatch"
           : settings.paused && a.reason !== "manual" ? "paused"
-          : active.some((b) => b.package === a.package && b.stream === a.stream) ? "this package's current run"
-          : active.length >= settings.max_active ? "a free slot" : "its turn",
+          : active.some(same(a)) ? "this package's current run"
+          : (a.next_check ?? 0) > now ? "git to show its branch"
+          : this.activeCount() >= settings.max_active ? "a free slot" : "its turn",
       })),
       queued: count("attempts WHERE state = 'queued'"),
       would_build: this.sql("SELECT * FROM decisions WHERE kind = 'would-build' ORDER BY at DESC, id DESC LIMIT 30"),
@@ -1204,7 +1170,7 @@ export class SchedulerCore {
          sum(feed_at IS NULL AND sweep_at IS NOT NULL) AS sweep_only,
          sum(first_signal = 'feed') AS found_first_by_feed, sum(first_signal = 'sweep') AS found_first_by_sweep,
          sum(first_signal = 'sweep' AND feed_at IS NULL AND first_at < ${now - FEED_MISS_AFTER}) AS missed_by_feed
-       FROM commits WHERE is_head = 1 AND first_signal <> 'manual' GROUP BY stream`);
+       FROM commits WHERE is_head = 1 AND first_signal IN ('feed', 'sweep') GROUP BY stream`);
     const duplicates = this.sql(
       `SELECT package, stream, branch, sha, epoch, count(*) AS times FROM decisions
        WHERE kind = 'would-build' AND reason <> 'manual' GROUP BY package, stream, branch, sha, epoch HAVING count(*) > 1 LIMIT 50`);

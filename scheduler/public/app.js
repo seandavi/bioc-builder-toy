@@ -21,8 +21,8 @@ const STAGE_NAMES = {
 const STATE_WORDS = {
   waiting: "waiting", queued: "queued", running: "running", passed: "passed", advice: "has advice", failed: "failed", lost: "machine lost", none: "not built",
 };
-const REASONS = { commit: "new commit", epoch: "new build setup", manual: "by hand", retry: "retry after a machine failure" };
-const VERDICTS = { passed: "passed", failed: "failed", infrastructure: "machine failure", "dispatch-error": "did not start" };
+const REASONS = { commit: "new commit", epoch: "new build setup", manual: "by hand" };
+const VERDICTS = { passed: "passed", failed: "failed", infrastructure: "machine failure", unknown: "result unknown", "dispatch-error": "did not start", closed: "closed by hand" };
 
 // Each state has its own shape, so that color is never the only difference.
 const MARKS = {
@@ -36,6 +36,7 @@ const MARKS = {
   none: "M4 8h8",
   feed: "M3.5 12.5h.01M3.5 8a4.5 4.5 0 0 1 4.5 4.5M3.5 3.5a9 9 0 0 1 9 9",
   sweep: "M13 8a5 5 0 1 1-1.6-3.7M13 2v3h-3",
+  dispatch: "M2.5 8h9M8.5 4.5L12 8l-3.5 3.5",
   manual: "M8 2.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5M3 13.5a5 5 0 0 1 10 0",
 };
 function mark(name) {
@@ -117,8 +118,8 @@ function inflightRow(r) {
 }
 
 function recentRow(r) {
-  const state = { passed: "passed", failed: "failed", infrastructure: "lost", "dispatch-error": "lost" }[r.verdict] ?? "queued";
-  const delivery = r.run_id === null ? ["", ""]
+  const state = { passed: "passed", failed: "failed", infrastructure: "lost", unknown: "lost", "dispatch-error": "lost", closed: "none" }[r.verdict] ?? "queued";
+  const delivery = !r.delivery ? ["", ""]
     : r.delivery === "delivered" ? ["delivered", "delivered"]
     : r.delivery === "undelivered" ? ["undelivered", "undelivered"] : ["pending", "delivery pending"];
   return h("li", { class: "done" },
@@ -144,11 +145,11 @@ function queueRow(r) {
 
 function reviewRow(r) {
   return h("li", {}, h("span", { class: "subject" }, packageLink(r), " ", streamTag(r), " ", commitLink(r)),
-    h("span", { class: "why" }, "sent ", clock("ago", r.dispatched_at)), h("code", {}, r.id));
+    h("span", { class: "why" }, "sent ", clock("ago", r.dispatched_at), r.slot_until > now() ? [", frees its slot ", clock("until", r.slot_until)] : ", holds no slot"), h("code", {}, r.id));
 }
 
 function commitRow(r) {
-  const words = { feed: "feed", sweep: "sweep", manual: "by hand" };
+  const words = { feed: "feed", sweep: "sweep", dispatch: "just before a build", manual: "by hand" };
   const other = r.first_signal === "sweep" ? (r.feed_at ? `, feed ${span(r.feed_at - r.first_at)} later` : ", not in the feed yet") : "";
   return h("li", { "data-commit": r.id },
     h("span", { class: "when fine" }, clock("ago", r.first_at)),
@@ -368,10 +369,10 @@ function connect() {
 const stateLegend = (states) => states.map((s) => h("span", { class: `key s-${s}` }, mark(s), STATE_WORDS[s]));
 show("stage-legend", h("p", {}, "One line per build, from the source package through the platforms to the container image. Under each stage: its time so far or in total, and the check's word when there is one (NOTE, WARNING, ERROR). A queued stage waits for a machine; a waiting one for an earlier stage. A stage is not built when the package has no use for it; there is no macOS build for devel. BiocCheck only advises: a build passes whatever it says."),
   h("p", { class: "keys" }, stateLegend(Object.keys(STATE_WORDS))));
-show("recent-legend", h("p", {}, `The marks are the stages in order: ${Object.values(STAGE_NAMES).join(", ")}. Then how long the run took, and whether the registry has the build. "Undelivered" means no receipt after 30 minutes.`),
+show("recent-legend", h("p", {}, `The marks are the stages in order: ${Object.values(STAGE_NAMES).join(", ")}. Then how long the run took, and whether the registry has the build. "Undelivered" means no receipt after 30 minutes. A machine failure, or a build that did not start, says nothing about the package and is not repeated by itself: a maintainer can build it again. A result is unknown when GitHub did not list the run's jobs within a day.`),
   h("p", { class: "keys" }, stateLegend(["passed", "advice", "failed", "lost", "none"])));
 show("signal-legend", h("p", {}, "New branch heads, newest first, and the signal that found each one first."),
-  h("p", { class: "keys" }, h("span", { class: "key" }, mark("feed"), "feed, read every 5 minutes"), h("span", { class: "key" }, mark("sweep"), "sweep of all branches, every 4 hours"), h("span", { class: "key" }, mark("manual"), "by hand")));
+  h("p", { class: "keys" }, h("span", { class: "key" }, mark("feed"), "feed, read every 5 minutes"), h("span", { class: "key" }, mark("sweep"), "sweep of all branches, every 4 hours"), h("span", { class: "key" }, mark("dispatch"), "look at git just before a build is sent"), h("span", { class: "key" }, mark("manual"), "by hand")));
 
 setInterval(() => {
   for (const el of document.querySelectorAll("time[data-since], time[data-ago], time[data-until]")) setClock(el);

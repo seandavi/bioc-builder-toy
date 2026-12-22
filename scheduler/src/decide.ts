@@ -3,7 +3,7 @@
 export type Stream = "devel" | "release";
 export const STREAMS: Stream[] = ["devel", "release"];
 export type Mode = "dry-run" | "live";
-export type Reason = "commit" | "epoch" | "manual" | "retry";
+export type Reason = "commit" | "epoch" | "manual";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -130,16 +130,16 @@ const failed = (job: Job) => job.conclusion === "failure" || job.conclusion === 
 export type Verdict = "passed" | "failed" | "infrastructure";
 
 /**
- * Judge an attempt from its full job list. BiocCheck is advisory: a run in which nothing else failed
- * has passed. It is an infrastructure failure when something other than the package stopped it and
- * no job failed on the package's account: with a real error present, a retry would only repeat it.
+ * Judge an attempt from its full job list. BiocCheck is advisory: a run that failed for nothing else
+ * has passed, but one that was stopped has not. It is an infrastructure failure when something other
+ * than the package stopped it and no job failed on the package's account.
  */
 export function judgeRun(conclusion: string | null, jobs: Job[]): Verdict {
   if (conclusion === "success") return "passed";
   const failures = latestJobs(jobs).filter(failed);
   const counted = failures.filter((j) => stagesOf(j.name)[0] !== "bioccheck");
   const stopped = conclusion === "startup_failure" || conclusion === "cancelled" || conclusion === "stale";
-  if (failures.length && !counted.length && !(stopped && failures.some((j) => j.lost))) return "passed";
+  if (conclusion === "failure" && failures.length && !counted.length) return "passed";
   if (counted.some((j) => !j.lost && stagesOf(j.name).length)) return "failed";
   // resolve only looks up a commit that exists, so its failure is never the package's.
   const lost = counted.some((j) => j.name === "resolve" || (j.lost && stagesOf(j.name).length));
@@ -206,4 +206,15 @@ export function nextReceiptCheck(now: number, finishedAt: number): number | null
 /** Nearest-rank percentile of an ascending list. */
 export function percentile(sorted: number[], p: number): number | null {
   return sorted.length ? sorted[Math.max(0, Math.ceil((p / 100) * sorted.length) - 1)]! : null;
+}
+
+// ---- Limits ----
+
+/** Until when GitHub wants no more requests, by the headers of an answer; null if it does not say so. */
+export function holdUntil({ status, headers }: Pick<Response, "status" | "headers">, now: number): number | null {
+  const after = Number(headers.get("retry-after"));
+  if (after > 0) return now + Math.min(after * 1000, 24 * HOUR);
+  const reset = Number(headers.get("x-ratelimit-reset")) * 1000;
+  if (headers.get("x-ratelimit-remaining") === "0" && reset > now) return Math.min(reset, now + 24 * HOUR);
+  return status === 429 ? now + MINUTE : null;
 }
