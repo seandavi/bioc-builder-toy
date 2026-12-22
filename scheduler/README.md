@@ -94,7 +94,7 @@ Kept in the Durable Object and changed with `POST /admin/...`, a JSON body and
 | | `{"id": "...", "action": "close"}` | No run started: give it up for good. To build the commit after all, use `/admin/build` next |
 
 Before `close`, look for the id in the titles of the
-[workflow's runs](https://github.com/seandavi/bioc-builder-toy/actions/workflows/build-package.yml):
+[workflow's runs](https://github.com/seandavi/bioc-package-builder/actions/workflows/build-package.yml):
 a run that turns up afterward is not followed, and its slot has been given away.
 
 The scheduler reads the versions in bioconductor.org's `config.yaml` daily. If they differ from its

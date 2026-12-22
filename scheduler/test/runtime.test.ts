@@ -166,7 +166,7 @@ test("webhook: unsigned and oversized bodies are refused, a signed one is taken"
   const large = () => new ReadableStream({ start(c) { for (let i = 0; i < 30; i++) c.enqueue(new Uint8Array(50_000)); c.close(); } }); // no Content-Length
   assert.equal((await send(large(), signed(""))).status, 413);
   assert.equal((await send(large())).status, 401, "not read at all");
-  const body = JSON.stringify({ repository: { full_name: "seandavi/bioc-builder-toy" }, workflow_job: { id: 1, run_id: 2, run_attempt: 1, name: "build / source", status: "queued", conclusion: null } });
+  const body = JSON.stringify({ repository: { full_name: "seandavi/bioc-package-builder" }, workflow_job: { id: 1, run_id: 2, run_attempt: 1, name: "build / source", status: "queued", conclusion: null } });
   assert.deepEqual(await (await send(body, signed(body))).json(), { ok: true });
 });
 

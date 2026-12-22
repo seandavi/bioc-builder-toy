@@ -12,7 +12,7 @@ import {
 import { migrate, type Sql, type Value } from "./schema.ts";
 import { NoSuchRepository, isPackageName, parseBranchHeads, parseFeed, parseManifest, parseVersions } from "./sources.ts";
 
-export const REPO = "seandavi/bioc-builder-toy";
+export const REPO = "seandavi/bioc-package-builder";
 const WORKFLOW = "build-package.yml";
 /** The ref every build is dispatched on; the registry takes builds from no other. */
 const REF = "main";

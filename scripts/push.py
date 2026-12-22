@@ -52,7 +52,7 @@ def send(method, url, bearer, body):
     try:
         try:
             conn.request(method, u.path + (f"?{u.query}" if u.query else ""), body=stream or body, headers={
-                "Authorization": f"Bearer {bearer}", "User-Agent": "bioc-builder-toy",
+                "Authorization": f"Bearer {bearer}", "User-Agent": "bioc-package-builder",
                 "Content-Type": "application/octet-stream" if stream else "application/json",
                 "Content-Length": str(body.stat().st_size if stream else len(body))})
         except (BrokenPipeError, ConnectionResetError):
