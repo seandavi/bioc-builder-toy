@@ -90,7 +90,8 @@ jobs:
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - name: Free disk space on runner
-        run: rm -Rf /host/usr/share/dotnet /host/usr/local/lib/android /host/usr/local/share/boost || true
+        # in the background: it takes a minute, and only a package with huge dependencies needs it
+        run: nohup rm -Rf /host/usr/share/dotnet /host/usr/local/lib/android /host/usr/local/share/boost > /dev/null 2>&1 &
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: .builder
@@ -138,7 +139,8 @@ jobs:
           JOB_STATUS: ${{ job.status }}
           FILE: ${{ steps.build.outputs.sourcepkg }}
           TARGET: ${{ steps.build.outputs.sourcepkg && 'source' || 'failure' }}
-      - id: matrix
+      - name: Choose architectures
+        id: matrix
         # The architectures r-universe builds for. Packages without compiled code need only one.
         env:
           COMPILED: ${{ steps.info.outputs.compiled }}

@@ -37,7 +37,7 @@ JOBS = [
     job(3, "build / linux-devel-x86_64", "linux-devel-x86_64: 4.7.0: NOTE: 11"),
     job(4, "docker / docker-devel-arm64", "docker-devel-arm64: 4.7.0: OK: 12"),
     job(5, "build / windows-devel-x86_64", "windows-devel-x86_64: 4.7.0: FAIL: "),
-    {"id": 6, "name": "build / macos-devel-${{ matrix.arch }}", "conclusion": "skipped"},
+    {"id": 6, "name": "build / macos-${{ inputs.r }}-${{ matrix.arch }}", "conclusion": "skipped"},
     job(7, "summary"),
     job(8, "push"),
 ]
