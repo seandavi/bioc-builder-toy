@@ -8,9 +8,9 @@ JOBS_NDJSON and ARTIFACTS_NDJSON are this run's jobs and artifacts from the GitH
 object per line. ARTIFACT_DIR holds the run's downloaded artifacts, one directory per artifact.
 
 Every job reports through a step named "Conclude: {config}: {R version}: {verdict}: {artifact id}",
-r-universe's convention, which docker.yml follows too. Every package artifact carries a
-pkgdata.txt (FILE, TARGET, DISTRO, CHECKSTATUS, and IMAGE for docker builds). The registry
-copies each file named here out of its artifact and refuses the record on a sha256 mismatch.
+r-universe's convention, which docker.yml follows too. {config} is also the last part of the job's
+name. Every package artifact carries a pkgdata.txt (FILE, TARGET, DISTRO, CHECKSTATUS, and IMAGE
+for docker builds). The registry refuses a file that does not match its sha256 here.
 Schema: seandavi/bioc-infrastructure#288.
 """
 import hashlib
@@ -22,6 +22,7 @@ from pathlib import Path
 
 CONCLUDE = re.compile(r"^Conclude: (?P<config>[^:]+): (?P<r>[^:]*): (?P<verdict>[^:]*):\s*(?P<artifact>\d*)\s*$")
 ARCHES = ("x86_64", "arm64")
+IN_BASE_IMAGE = re.compile(r"source$|bioc-checks$|linux-")  # configs that run in ctx["image"]
 
 
 def ndjson(path):
@@ -57,7 +58,7 @@ def record(ctx, jobs, artifacts, adir):
     names = {str(a["id"]): a for a in artifacts}
     out_jobs = []
     for j in jobs:
-        if j.get("conclusion") == "skipped" or j["name"] == "summary":
+        if j.get("conclusion") == "skipped" or j["name"] in ("summary", "push"):
             continue
         c = next((m.groupdict() for s in j.get("steps") or [] if (m := CONCLUDE.match(s["name"]))), None)
         a = names.get(c["artifact"]) if c and c["artifact"] else None
@@ -65,6 +66,8 @@ def record(ctx, jobs, artifacts, adir):
             "job_id": j["id"], "name": j["name"], "conclusion": j.get("conclusion"),
             "started_at": j.get("started_at"), "completed_at": j.get("completed_at"),
             "runner": j.get("runner_name"), "labels": j.get("labels"),
+            # the container, by digest; a docker job's comes from its pkgdata.txt, below
+            "image": ctx.get("image") if c and IN_BASE_IMAGE.match(c["config"]) else None,
             # null when the job has no Conclude step (resolve): recorded, never guessed
             "config": c and c["config"], "r_version": c and c["r"] or None, "verdict": c and c["verdict"],
             # digest is GitHub's, of the zip; file and sha256 (of the package file) are filled below,
@@ -83,6 +86,7 @@ def record(ctx, jobs, artifacts, adir):
         facts = {**file_facts(f), "artifact": d.name}
         if d.name in by_artifact:  # #288: a job's artifact names the package file in it, with sha256
             by_artifact[d.name]["artifact"].update(file=facts["file"], sha256=facts["sha256"])
+            by_artifact[d.name]["image"] = pd.get("IMAGE") or by_artifact[d.name]["image"]
         if pd.get("TARGET") == "source":
             tarball = facts
             continue
@@ -92,7 +96,7 @@ def record(ctx, jobs, artifacts, adir):
             **facts, "os": pd.get("TARGET"), "distro": pd.get("DISTRO") or None,
             "arch": arch if arch in ARCHES else None, "config": j.get("config"),
             "r_version": j.get("r_version"), "check": pd.get("CHECKSTATUS") or j.get("verdict"),
-            "job_id": j.get("job_id"), "image": pd.get("IMAGE") or None,
+            "job_id": j.get("job_id"), "image": pd.get("IMAGE") or j.get("image"),
         })
 
     package, version = description(Path(adir) / tarball["artifact"] / tarball["file"]) if tarball else (

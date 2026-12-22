@@ -1,4 +1,4 @@
-# Build one R package from a git URL with r-universe's reusable build workflow.
+# Build one R package from a git URL, on the one R version its Bioconductor branch uses.
 # Dispatch: gh workflow run build-package.yml -f repository=<url> -f ref=<branch|sha>
 name: Build package
 run-name: ${{ inputs.repository }}@${{ inputs.ref }}${{ inputs.run_id && format(' [{0}]', inputs.run_id) || '' }}
@@ -23,23 +23,28 @@ on:
         description: Package subdirectory, if any
         default: ''
       skip:
-        description: Platforms to skip, e.g. "macos windows wasm docker"
+        description: Platforms to skip, e.g. "macos windows linux docker"
         default: ''
       run_id:
         description: Caller's correlation id, shown in the run name
         default: ''
 
+# Jobs that run package code (build, docker) get this and nothing more. The summary and push jobs
+# ask for what they need, and run no package code.
+permissions:
+  contents: read
+
 jobs:
   resolve:
-    # build-source checks ref out with `git fetch origin $ref; git reset --hard $ref`, which only
-    # works for a sha or the default branch. So turn a branch name into its head sha here, and pass
-    # the branch separately (build-source records it as RemoteRef).
+    # Everything that depends on the branch is decided here: the exact commit, the R version, the
+    # images and where dependencies come from.
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.r.outputs.sha }}
       branch: ${{ steps.r.outputs.branch }}
       universe: ${{ steps.r.outputs.universe }}
-      variables: ${{ steps.r.outputs.variables }}
+      r: ${{ steps.r.outputs.r }}
+      image: ${{ steps.r.outputs.image }}
       tag: ${{ steps.r.outputs.tag }}
       images: ${{ steps.image.outputs.images }}
     steps:
@@ -57,15 +62,23 @@ jobs:
           else
             echo "::error::$REF is neither a branch of $REPOSITORY nor a full commit sha"; exit 1
           fi
-          [[ $branch == RELEASE_* ]] && default=bioc-release || default=bioc
-          # Bioconductor branch names are the image tags; anything else (a sha) builds on devel.
-          [[ $branch == RELEASE_* ]] && tag=$branch || tag=devel
+          # One R version per branch. The images change only when someone changes them here, which
+          # is what decides the R version on Linux. Digests: README, "Versions".
+          base=ghcr.io/r-universe-org/base-image
+          if [[ $branch == RELEASE_* ]]; then
+            r=release universe=bioc-release tag=$branch
+            image=$base@sha256:82430edf74f8a9bc1b4fe3041c22c5fcd5351ffa4c2ad1665c473205b3df3302  # R 4.6.2
+          else  # devel, and anything else (a sha without a branch)
+            r=devel universe=bioc tag=devel
+            image=$base@sha256:0b63a8b894f552bde6c0628f8fbdf5065c45a2a1912a303cb9faad4269f492c6  # R 4.7.0 devel
+          fi
           {
             echo "sha=$sha"
             echo "branch=$branch"
             echo "tag=$tag"
-            echo "universe=${UNIVERSE:-$default}"
-            echo "variables=$(jq -cn --arg branch "$branch" '{branch: $branch}')"
+            echo "r=$r"
+            echo "image=$image"
+            echo "universe=${UNIVERSE:-$universe}"
           } | tee -a "$GITHUB_OUTPUT"
       - id: image
         # The tag's per-arch digests, so the docker jobs run, and the record names, one exact image.
@@ -81,23 +94,22 @@ jobs:
 
   build:
     needs: resolve
-    # Vendored copy of r-universe's build.yml, minus oldrel (see its header).
     uses: ./.github/workflows/rubuild.yml
     with:
+      r: ${{ needs.resolve.outputs.r }}
+      image: ${{ needs.resolve.outputs.image }}
       repository: ${{ inputs.repository }}
       ref: ${{ needs.resolve.outputs.sha }}
+      branch: ${{ needs.resolve.outputs.branch }}
       subdir: ${{ inputs.subdir }}
       skip: ${{ inputs.skip }}
       universe: ${{ needs.resolve.outputs.universe }}  # dependencies come from <universe>.r-universe.dev
-      organization: bioconductor  # adds the BiocCheck job; no extra repos
-      variables: ${{ needs.resolve.outputs.variables }}  # {"branch": ...}, rubuild passes it to build-source
-      timeout: 90                 # what r-universe gives Bioconductor packages
 
   docker:
     # ponytail: waits for every rubuild platform, since a caller can't need one job of a
     # reusable workflow; split rubuild's source job out if the wait matters.
     needs: [resolve, build]
-    if: ${{ !cancelled() && needs.build.outputs.package && !contains(inputs.skip, 'docker') }}
+    if: ${{ !cancelled() && needs.build.outputs.sourcepkg && !contains(inputs.skip, 'docker') }}
     uses: ./.github/workflows/docker.yml
     with:
       tag: ${{ needs.resolve.outputs.tag }}
@@ -116,10 +128,11 @@ jobs:
       id-token: write      # attestation
       attestations: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           sparse-checkout: scripts
-      - uses: actions/download-artifact@v8
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true  # a run that built nothing still gets a record
         with:
           pattern: package-*
@@ -128,6 +141,7 @@ jobs:
         id: record
         env:
           GH_TOKEN: ${{ github.token }}
+          R: ${{ needs.resolve.outputs.r }}
           RUN: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
           CONTEXT: >-
             {"builder": {"id": "bioc-builder-toy", "trust": "report",
@@ -138,6 +152,7 @@ jobs:
              "source": {"git_url": ${{ toJSON(inputs.repository) }}, "ref": ${{ toJSON(inputs.ref) }},
                         "branch": ${{ toJSON(needs.resolve.outputs.branch) }}, "commit": ${{ toJSON(needs.resolve.outputs.sha) }},
                         "subdir": ${{ toJSON(inputs.subdir) }}},
+             "image": ${{ toJSON(needs.resolve.outputs.image) }},
              "bioc_branch": ${{ toJSON(needs.resolve.outputs.tag) }}, "universe": ${{ toJSON(needs.resolve.outputs.universe) }},
              "package": ${{ toJSON(needs.build.outputs.package) }}, "version": ${{ toJSON(needs.build.outputs.version) }}}
         run: |
@@ -150,29 +165,74 @@ jobs:
                  "| job | R | verdict |", "|---|---|---|",
                  (.jobs[] | select(.config) | "| \(.config) | \(.r_version) | \(.verdict) |")' \
             record/record.json >> "$GITHUB_STEP_SUMMARY"
+          if [ "$R" = devel ]; then
+            printf '\nmacOS is not built: there are no R-devel binaries for it.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
           # the files the record names, for the attestation
           { echo "subjects<<EOF"
             jq -r '(.tarball // empty), .binaries[] | "artifacts/\(.artifact)/\(.file)"' record/record.json
             echo EOF; } >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: record
           path: record/record.json
+          overwrite: true  # a re-run's record replaces the earlier attempt's
       - name: Attest package files
         if: steps.record.outputs.subjects != ''
-        uses: actions/attest-build-provenance@v3
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
         with:
           subject-path: |
             ${{ steps.record.outputs.subjects }}
             record/record.json
-      - name: Tell the registry
-        # "Look at this run now" (seandavi/bioc-infrastructure#297). The registry reads the run, its
-        # artifacts and record.json from GitHub itself, so the body names the run and nothing else.
-        # Its cron sweep finds runs this misses, so a failure here never fails the build.
+
+  push:
+    # Sends the record and the files it names to the registry (ADR 0021 in
+    # seandavi/bioc-infrastructure). Failed builds are sent too. The registry checks this job's
+    # OIDC token, so the job runs no package code and nothing here is a secret.
+    # Repository variable REGISTRY_PUSH: "required" once the registry must have the endpoint, "off"
+    # to never push (a fork); unset, a registry without the endpoint is reported and that is all.
+    needs: summary
+    if: ${{ !cancelled() && needs.summary.result == 'success' && vars.REGISTRY_PUSH != 'off' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: record
+          path: record
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: artifacts
+      - name: Push the build
+        id: push
+        env:
+          REGISTRY: ${{ vars.REGISTRY || 'https://registry.bioconductor.org' }}
+          PUSH_REQUIRED: ${{ vars.REGISTRY_PUSH == 'required' }}
+        run: |
+          mkdir -p artifacts
+          python3 -I scripts/push.py record/record.json artifacts receipt.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.push.outputs.status == 'stored'
+        with:
+          name: receipt
+          path: receipt.json
+          overwrite: true
+      - name: Hint the registry
+        # DELETE this step once pushes are stored: until then the registry pulls the run itself
+        # after "look at this run now" (seandavi/bioc-infrastructure#297). The body names the run
+        # and nothing else, and the registry's sweep finds runs this misses.
+        if: ${{ !cancelled() && steps.push.outputs.status != 'stored' }}
         continue-on-error: true
         env:
           BODY: '{"gh_repo": ${{ toJSON(github.repository) }}, "run_id": ${{ github.run_id }}}'
         run: |
           curl -sS --max-time 300 -X POST https://registry.bioconductor.org/intake/hint \
             -H 'content-type: application/json' -d "$BODY" | tee hint.json
-          echo; jq -r '"", "registry: \(.status // .error) \(.trust // "") \((.reasons // []) | join("; "))"' hint.json >> "$GITHUB_STEP_SUMMARY"
+          echo; jq -r '"", "hint: \(.status // .error) \(.trust // "") \((.reasons // []) | join("; "))"' hint.json >> "$GITHUB_STEP_SUMMARY"

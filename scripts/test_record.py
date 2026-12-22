@@ -30,36 +30,38 @@ def job(id, name, conclude=None):
     return {"id": id, "name": name, "conclusion": "success", "steps": steps}
 
 
-CTX = {"builder": {"gh_repo": "o/toy"}, "source": {"commit": "abc"}, "bioc_branch": "devel"}
+CTX = {"builder": {"gh_repo": "o/toy"}, "source": {"commit": "abc"}, "bioc_branch": "devel", "image": "base@sha256:b"}
 JOBS = [
     job(1, "resolve"),
-    job(2, "build / Source pkg and vignettes", "source: 4.6.2: OK: 10"),
-    job(3, "build / R-release for Linux", "linux-release-x86_64: 4.6.2: NOTE: 11"),
-    job(4, "docker / bioconductor_docker:devel arm64", "docker-devel-arm64: 4.6.2: OK: 12"),
-    job(5, "build / R-devel for Windows", "windows-devel-x86_64: 4.7.0: FAIL: "),
-    {"id": 6, "name": "build / R-release for Wasm", "conclusion": "skipped"},
+    job(2, "build / source", "source: 4.7.0: OK: 10"),
+    job(3, "build / linux-devel-x86_64", "linux-devel-x86_64: 4.7.0: NOTE: 11"),
+    job(4, "docker / docker-devel-arm64", "docker-devel-arm64: 4.7.0: OK: 12"),
+    job(5, "build / windows-devel-x86_64", "windows-devel-x86_64: 4.7.0: FAIL: "),
+    {"id": 6, "name": "build / macos-devel-${{ matrix.arch }}", "conclusion": "skipped"},
     job(7, "summary"),
+    job(8, "push"),
 ]
-ARTIFACTS = [{"id": 10, "name": "package-source"}, {"id": 11, "name": "package-linux-release-x86_64"},
+ARTIFACTS = [{"id": 10, "name": "package-source"}, {"id": 11, "name": "package-linux-devel-x86_64"},
              {"id": 12, "name": "package-docker-devel-arm64"}]
 
 with tempfile.TemporaryDirectory() as adir:
     artifact(adir, "package-source", "demo_1.2.3.tar.gz", {"TARGET": "source"}, source_tarball())
-    artifact(adir, "package-linux-release-x86_64", "demo_1.2.3_R_x86_64-pc-linux-gnu.tar.gz",
+    artifact(adir, "package-linux-devel-x86_64", "demo_1.2.3_R_x86_64-pc-linux-gnu.tar.gz",
              {"TARGET": "linux", "DISTRO": "resolute", "CHECKSTATUS": "NOTE"})
     artifact(adir, "package-docker-devel-arm64", "demo_1.2.3_R_aarch64-unknown-linux-gnu.tar.gz",
              {"TARGET": "linux", "DISTRO": "noble", "CHECKSTATUS": "OK", "IMAGE": "img@sha256:d"})
     r = record(CTX, JOBS, ARTIFACTS, adir)
 
 assert (r["package"], r["version"], r["status"]) == ("demo", "1.2.3", "ok"), r
-assert [j["job_id"] for j in r["jobs"]] == [1, 2, 3, 4, 5], "skipped and summary jobs are left out"
+assert [j["job_id"] for j in r["jobs"]] == [1, 2, 3, 4, 5], "skipped, summary and push jobs are left out"
 resolve, _, _, _, win = r["jobs"]
 assert resolve["config"] is None and resolve["verdict"] is None, "no Conclude step: nothing guessed"
 assert win["verdict"] == "FAIL" and win["artifact"] is None
 linux, docker = sorted(r["binaries"], key=lambda b: b["artifact"], reverse=True)
-assert linux["config"] == "linux-release-x86_64" and linux["arch"] == "x86_64" and linux["image"] is None
+assert linux["config"] == "linux-devel-x86_64" and linux["arch"] == "x86_64" and linux["image"] == "base@sha256:b"
 assert docker["config"] == "docker-devel-arm64" and docker["arch"] == "arm64" and docker["distro"] == "noble"
 assert docker["image"] == "img@sha256:d" and docker["job_id"] == 4
+assert [j["image"] for j in r["jobs"]] == [None, "base@sha256:b", "base@sha256:b", "img@sha256:d", None]
 assert all(b["source_sha256"] == r["tarball"]["sha256"] for b in r["binaries"])
 src_job, linux_job, docker_job = r["jobs"][1:4]
 assert src_job["artifact"]["sha256"] == r["tarball"]["sha256"] and src_job["artifact"]["file"] == "demo_1.2.3.tar.gz"

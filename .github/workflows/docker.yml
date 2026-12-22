@@ -22,9 +22,13 @@ on:
         type: string
         required: true
 
+# The job runs package code.
+permissions:
+  contents: read
+
 jobs:
   docker:
-    name: bioconductor_docker:${{ inputs.tag }} ${{ matrix.arch }}
+    name: docker-${{ inputs.tag }}-${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
@@ -37,7 +41,7 @@ jobs:
       run:
         shell: bash  # explicit, for pipefail: the default shell has none
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: package-source
 
@@ -87,11 +91,12 @@ jobs:
           cat pkgdata.txt
           echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: artifact
         if: always()
         with:
           name: package-docker-${{ inputs.tag }}-${{ matrix.arch }}
+          overwrite: true
           path: |
             *_R_*.tar.gz
             build.log
@@ -102,7 +107,7 @@ jobs:
       - name: Fetch r-universe's Linux binary
         # pattern, not name: pure-R packages have no arm64 build on r-universe, and a
         # pattern matching nothing is not an error.
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: package-linux-${{ steps.deps.outputs.r }}-${{ matrix.arch }}
           path: r-universe
