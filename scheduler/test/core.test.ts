@@ -196,6 +196,7 @@ test("live: dispatches only build-list packages, with the inputs build-package.y
   assert.match(id, /^limma-dddddddd-[0-9a-f]{8}$/);
   assert.deepEqual(w.dispatches[0], { ref: "main", inputs: { repository: "https://git.bioconductor.org/packages/limma", ref: sha("d"), branch: "devel", run_id: id } });
   assert.deepEqual(w.decisions("would-build").map((d) => d.package), ["edgeR"]);
+  assert.deepEqual(w.core.snapshot().commits.map((c: any) => [c.package, c.listed]).sort(), [["edgeR", false], ["limma", true]]);
 });
 
 test("no failure is repeated by itself, not even a machine's: a person builds it again", async () => {
@@ -897,11 +898,11 @@ test("a manual build that has not started follows the branch to a newer commit",
   assert.deepEqual(w.dispatches.map((d) => d.inputs.ref), [sha("d")]);
 });
 
-test("more than 20 packages on the build list: nothing is dispatched, and the page says why", async () => {
-  const list = Array.from({ length: 21 }, (_, i) => `p${i}`);
+test("more than 40 packages on the build list: nothing is dispatched, and the page says why", async () => {
+  const list = Array.from({ length: 41 }, (_, i) => `p${i}`);
   const w = new World({ buildList: list });
-  assert.throws(() => w.core.setSettings({ mode: "live" }), /names 21 packages and the limit is 20/);
-  assert.match(w.core.snapshot().status.alerts.join(), /limit is 20/);
+  assert.throws(() => w.core.setSettings({ mode: "live" }), /names 41 packages and the limit is 40/);
+  assert.match(w.core.snapshot().status.alerts.join(), /limit is 40/);
   const grown = await live();
   grown.core.setSettings({ paused: true });
   grown.devel.limma = sha("d");

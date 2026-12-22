@@ -64,7 +64,7 @@ const JUDGE_AFTER = MINUTE;
 const JUDGE_BY = DAY;
 
 /** The trial's limit on what may be dispatched at all. */
-export const MAX_BUILD_LIST = 20;
+export const MAX_BUILD_LIST = 40;
 
 // History is kept for a year, and never more rows than this. build_keys, which prevents repeated
 // builds, is separate and never pruned.
@@ -1152,7 +1152,8 @@ export class SchedulerCore {
       queued: count("attempts WHERE state = 'queued'"),
       would_build: this.sql("SELECT * FROM decisions WHERE kind = 'would-build' ORDER BY at DESC, id DESC LIMIT 30"),
       recent: attempts("state = 'finished' ORDER BY finished_at DESC LIMIT 25").map(withCells),
-      commits: this.sql("SELECT * FROM commits WHERE is_head = 1 ORDER BY first_at DESC, id DESC LIMIT 30"),
+      commits: this.sql("SELECT * FROM commits WHERE is_head = 1 ORDER BY first_at DESC, id DESC LIMIT 30")
+        .map((c): Record<string, any> => ({ ...c, listed: this.buildList.has(c.package) })),
     };
   }
 

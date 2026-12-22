@@ -100,9 +100,9 @@ a run that turns up afterward is not followed, and its slot has been given away.
 The scheduler reads the versions in bioconductor.org's `config.yaml` daily. If they differ from its
 own, the dashboard says so and nothing changes until someone calls `/admin/versions`.
 
-`build-list.json` is an array of package names, e.g. `["limma", "edgeR"]`, 20 at most: with more,
-nothing is dispatched and the page says why. It is empty until the maintainer fills it, and a change
-takes effect with the next deploy. What is queued for a package taken off the list is dropped then.
+`build-list.json` is an array of package names, e.g. `["limma", "edgeR"]`, 40 at most: with more,
+nothing is dispatched and the page says why. A change takes effect with the next deploy: a package added
+to it is built from its next commit on. The trial's are packages no other Bioconductor package depends on. What is queued for a package taken off the list is dropped then.
 
 History is kept for a year and up to 50,000 decisions, 50,000 commits and 5,000 builds. What prevents
 repeated builds is stored apart and never deleted.
