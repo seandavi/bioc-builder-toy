@@ -52,8 +52,6 @@ const DISPATCH_TIMEOUT = 20 * SECOND;
 const DISPATCH_GRACE = 10 * MINUTE;
 /** Pages of 100 runs searched for it, all started since the dispatch. */
 const SEARCH_PAGES = 5;
-/** How long a build under review keeps its slot after the dispatch: the time limits of the workflow's jobs add up to 6.5 hours. */
-const REVIEW_SLOT = 7 * HOUR;
 /** Before asking git again, when it could not confirm the head of a queued build. */
 const HEAD_AGAIN = FEED_EVERY;
 /** Ask GitHub about a run that no webhook has mentioned for this long. */
@@ -218,10 +216,9 @@ export class SchedulerCore {
   private jobs(runId: number | null): Job[] {
     return runId === null ? [] : (this.sql("SELECT * FROM jobs WHERE run_id = ? ORDER BY job_id", runId) as unknown as Job[]);
   }
-  /** Slots taken. A build under review may be running, so it counts until no run could last any longer. */
+  /** Slots taken. A build under review may be running, so it counts until a person resolves it. */
   private activeCount(): number {
-    return this.sql("SELECT count(*) AS n FROM attempts WHERE state IN ('dispatching', 'running') OR (state = 'review' AND dispatched_at > ?)",
-      this.deps.now() - REVIEW_SLOT)[0]!.n;
+    return this.sql("SELECT count(*) AS n FROM attempts WHERE state IN ('dispatching', 'running', 'review')")[0]!.n;
   }
   /** GitHub has asked for a pause, or refused the credential. */
   private hold(): { until: number; message: string } | null {
@@ -649,7 +646,18 @@ export class SchedulerCore {
 
   private async dispatchQueue() {
     const next = () => (this.supersedeStale(), this.nextToDispatch());
+    // Git is asked once per branch and tick, so a branch that keeps moving cannot keep this going.
+    const asked = new Map<string, string>();
     for (let att = next(); att; att = next()) {
+      const branch = `${att.package} ${att.branch}`;
+      if (asked.get(branch) === att.sha) {
+        await this.dispatch(att);
+        continue;
+      }
+      if (asked.has(branch)) {
+        this.sql("UPDATE attempts SET next_check = ? WHERE id = ? AND state = 'queued'", this.deps.now() + HEAD_AGAIN, att.id);
+        continue;
+      }
       let head: string | undefined;
       let trouble = `git shows no branch ${att.branch}`;
       try {
@@ -661,10 +669,10 @@ export class SchedulerCore {
         this.sql("UPDATE attempts SET next_check = ?, detail = ? WHERE id = ? AND state = 'queued'", this.deps.now() + HEAD_AGAIN, trouble, att.id);
         return; // the others get their turn in the next tick, so that a dead server cannot hold up this one
       }
+      asked.set(branch, head);
       this.observeHead(att.package, att.stream, head, "dispatch");
-      // Meanwhile the head, the settings or the slots may have changed: only what is still next goes out,
-      // and nothing is awaited between this check and the state "dispatching".
-      if (next()?.id === att.id) await this.dispatch(att);
+      // Meanwhile the head, the settings or the slots may have changed. The loop chooses again, and
+      // nothing is awaited between that choice and the state "dispatching".
     }
   }
 
@@ -1131,7 +1139,7 @@ export class SchedulerCore {
         undelivered: count("attempts WHERE finished_at >= ? AND delivery = 'undelivered'", midnight),
       },
       inflight: active.map(withCells),
-      review: review.map((a) => ({ ...shown(a), slot_until: a.dispatched_at! + REVIEW_SLOT })),
+      review: review.map(shown),
       queue: attempts("state = 'queued' ORDER BY reason <> 'manual', queued_at LIMIT 100").map((a) => ({
         ...shown(a),
         waits_for: settings.mode === "dry-run" ? "dry run"

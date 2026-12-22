@@ -600,24 +600,22 @@ async function inReview() {
   return { w, id: w.attempts()[0].id as string };
 }
 
-test("an unclear dispatch goes to review: it is never sent again, and keeps its slot for seven hours", async () => {
+test("an unclear dispatch goes to review: it is never sent again, and keeps its slot until a person resolves it", async () => {
   const { w, id } = await inReview();
-  const sentAt = w.attempts()[0].dispatched_at;
   w.core.setSettings({ max_active: 1 });
   assert.deepEqual(w.attempts().map((a) => a.state), ["review"]);
   const [shown] = w.core.snapshot().review;
-  assert.deepEqual([shown!.id, shown!.slot_until], [id, sentAt + 7 * HOUR]);
+  assert.equal(shown!.id, id);
   assert.match(shown!.detail!, /no run found in 10 minutes/);
   await assert.rejects(w.core.buildNow("limma", "devel"), /resolve it first/);
   w.devel.edgeR = sha("e");
   w.feed.unshift({ package: "edgeR", sha: sha("e") });
-  await w.pass(sentAt + 7 * HOUR - MINUTE - w.now);
+  await w.pass(30 * HOUR);
   assert.deepEqual(sent(w), ["limma d"]);
   assert.equal(w.core.snapshot().queue[0]!.waits_for, "a free slot");
+  await w.core.resolveReview(id, "close", undefined);
   await w.pass(10 * MINUTE);
   assert.deepEqual(sent(w), ["limma d", "edgeR e"]);
-  await w.pass(26 * HOUR);
-  assert.deepEqual([w.attempts()[0].state, w.dispatches.length], ["review", 2]);
 });
 
 test("three unclear dispatches that did start leave no room for a fourth run", async () => {
@@ -642,7 +640,7 @@ test("while a package waits for review nothing newer is sent for its branch, but
   await w.pass(4 * HOUR + 15 * MINUTE);
   w.onDispatch = (inputs) => Response.json({ workflow_run_id: w.start(inputs.run_id).id });
   w.release.limma = sha("e");
-  await w.pass(8 * HOUR); // the slot is free again
+  await w.pass(8 * HOUR);
   assert.deepEqual(w.attempts().map((a) => a.state), ["review", "queued"]);
   assert.match(w.core.snapshot().queue[0]!.waits_for, /a person to review/);
   // A new release: the same package, stream and commit on another branch.
@@ -852,6 +850,15 @@ test("what changes while git is asked still counts: mode, pause, slots", async (
   w.meanwhile = (url) => { if (url.includes("/packages/limma/")) w.core.onRun({ ...w.runs[0]!, run_attempt: 2, status: "queued" }); };
   await w.core.tick();
   assert.deepEqual(sent(w), ["edgeR b"]);
+});
+
+test("a branch that moves at every look is asked about once a tick, and what git answered is sent", async () => {
+  const w = await aboutToSend();
+  let asked = 0;
+  w.devel.limma = sha("e");
+  w.meanwhile = (url) => { if (url.includes("/packages/limma/")) w.devel.limma = sha(++asked % 2 ? "d" : "e"); };
+  await w.core.tick();
+  assert.deepEqual([asked, sent(w)], [1, ["limma e"]]);
 });
 
 test("a deploy that takes a package off the build list drops what is queued for it, also while paused", async () => {

@@ -56,7 +56,7 @@ export function run(kind, receive) {
       build(about("limma", "devel", "manual"), 1, STAGES.map((stage, i) => (i ? cell(stage, "waiting") : cell("source", "running", t - 0.7 * MIN)))),
     ];
     const unclear = about("Rhtslib", "release");
-    s.review = [{ ...unclear, id: `Rhtslib-${unclear.sha.slice(0, 8)}-${hex(8)}`, state: "review", dispatched_at: t - 26 * MIN, slot_until: t + 394 * MIN, run_id: null, detail: null }];
+    s.review = [{ ...unclear, id: `Rhtslib-${unclear.sha.slice(0, 8)}-${hex(8)}`, state: "review", dispatched_at: t - 26 * MIN, run_id: null, detail: null }];
     s.queue = [["S4Vectors", "devel", "commit", "a free slot"], ["BiocParallel", "release", "commit", "this package's current run"], ["IRanges", "devel", "epoch", "a free slot"]]
       .map(([p, stream, reason, waits_for], i) => ({ ...about(p, stream, reason), epoch: 2, state: "queued", queued_at: t - (9 - 3 * i) * MIN, waits_for }));
     s.queued = 3;

@@ -145,7 +145,7 @@ function queueRow(r) {
 
 function reviewRow(r) {
   return h("li", {}, h("span", { class: "subject" }, packageLink(r), " ", streamTag(r), " ", commitLink(r)),
-    h("span", { class: "why" }, "sent ", clock("ago", r.dispatched_at), r.slot_until > now() ? [", frees its slot ", clock("until", r.slot_until)] : ", holds no slot"), h("code", {}, r.id));
+    h("span", { class: "why" }, "sent ", clock("ago", r.dispatched_at)), h("code", {}, r.id));
 }
 
 function commitRow(r) {

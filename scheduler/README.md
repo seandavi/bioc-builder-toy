@@ -33,9 +33,8 @@ builds nothing.
   - If a dispatch gets no answer, the scheduler looks for its run by id. If there is none after 10
     minutes, the build **needs review**. It is never sent again by itself, and nothing else is sent
     for that package and branch until a person resolves it (below). Because it may be running, it
-    keeps its slot for 7 hours after it was sent: the time limits of a run's jobs add up to 6.5 hours
-    (source 90 minutes, platforms 150, container 150; change `REVIEW_SLOT` in `src/core.ts` with them).
-    Closing it frees the slot at once. A run that shows up within a day is picked up.
+    keeps its slot until then, so a few of these stop all building: look at them soon. A run that
+    shows up within a day is picked up.
 - **Follows** runs through GitHub webhooks, and asks GitHub about a run it has not heard of for 10
   minutes. Only runs of that workflow, dispatched on `main`, are taken for its own. A run that has
   ended frees its slot at once. If someone re-runs it on GitHub, the same build is updated. When
