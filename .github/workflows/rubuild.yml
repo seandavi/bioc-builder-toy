@@ -281,7 +281,7 @@ jobs:
         run: echo "Artifact URL ${{steps.artifact.outputs.artifact-url}}"
         if: always()
 
-  # Release only: nobody publishes R-devel for macOS, neither CRAN nor r-universe.
+  # Release only: neither CRAN nor r-universe has package binaries for R-devel on macOS.
   macos:
     needs: [source]
     if: ${{ !cancelled() && !contains(inputs.skip, 'macos') && inputs.r == 'release' && needs.source.outputs.sourcepkg }}

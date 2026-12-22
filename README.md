@@ -42,7 +42,8 @@ in the run summary.
 | `RELEASE_3_xx` | release (4.6) | `base-image`, release | `bioc-release.r-universe.dev` |
 | `devel`, or a sha without `branch` | devel (4.7) | `base-image`, devel | `bioc.r-universe.dev` |
 
-There is no macOS job for devel: neither CRAN nor r-universe publishes R-devel for macOS.
+There is no macOS job for devel: neither CRAN nor r-universe has package binaries for R-devel on
+macOS.
 
 - Actions are pinned by commit. r-universe's actions call a few others (`actions/cache`,
   `actions/download-artifact`) by tag, which this repository cannot pin.
