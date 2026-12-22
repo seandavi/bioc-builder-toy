@@ -151,11 +151,12 @@ function reviewRow(r) {
 function commitRow(r) {
   const words = { feed: "feed", sweep: "sweep", dispatch: "just before a build", manual: "by hand" };
   const other = r.first_signal === "sweep" ? (r.feed_at ? `, feed ${span(r.feed_at - r.first_at)} later` : ", not in the feed yet") : "";
+  const unlisted = r.listed === false && state.status?.mode !== "dry-run" ? " · not on the build list" : "";
   return h("li", { "data-commit": r.id },
     h("span", { class: "when fine" }, clock("ago", r.first_at)),
     h("span", { class: "subject" }, packageLink(r), " ", streamTag(r), " ", commitLink(r)),
     r.subject ? h("span", { class: "message" }, r.subject) : null,
-    h("span", { class: "signal fine" }, mark(r.first_signal), `${words[r.first_signal] ?? r.first_signal}${other}`));
+    h("span", { class: "signal fine" }, mark(r.first_signal), `${words[r.first_signal] ?? r.first_signal}${other}${unlisted}`));
 }
 
 // ---- Sections ----
@@ -218,8 +219,8 @@ function drawStatus() {
   $("review-section").hidden = !state.review?.length;
   $("queue-section").hidden = dry && !state.queued;
   $("recent-section").hidden = dry && !state.recent?.length;
-  $("would-h").textContent = dry ? "Would be built" : "Watched only: would be built";
-  $("would-legend").textContent = `Newest first: package, stream, commit, reason, and when it was decided. ${dry ? "In a dry run these are only recorded." : "These packages are not on the build list, so they are only recorded."}`;
+  $("would-h").textContent = dry ? "Would be built" : "Not on the build list";
+  $("would-legend").textContent = `Newest first: package, stream, commit, reason, and when it was decided. ${dry ? "In a dry run these are only recorded." : `Only the ${plural(s.build_list, "package")} on the build list are built. Commits to the others are recorded, and nothing is started.`}`;
 }
 
 function drawInflight() {

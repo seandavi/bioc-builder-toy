@@ -22,7 +22,7 @@ export function run(kind, receive) {
       feed: ["devel", "release"].map((stream) => ({ stream, checked_at: t - 2 * MIN, changed_at: t - 9 * MIN })),
       sweep: dry ? { started_at: t - 5 * MIN, checked: 900, total: 2545, deferred: 0 } : null,
       last_sweep: { started_at: t - 96 * MIN, finished_at: t - 84 * MIN, checked: 2545, total: 2545, found: none ? 0 : 3, missing: 0, unread: 0 },
-      next_sweep: t + 144 * MIN, watching: 2545, build_list: 20,
+      next_sweep: t + 144 * MIN, watching: 2545, build_list: 40,
       alerts: dry || none ? [] : ["bioconductor.org now says release 3.25 and devel 3.26; the scheduler still uses 3.24 and 3.25."],
     },
     today: { since: t, commits: none ? 0 : 23, would_build: dry ? 23 : 17, started: none ? 0 : 6, passed: none ? 0 : 3, failed: none ? 0 : 1, infrastructure: none ? 0 : 1, undelivered: none ? 0 : 1 },
@@ -32,6 +32,7 @@ export function run(kind, receive) {
     const commit = (pkg, stream, ago, signal, subject, feedAfter = null) => ({
       ...about(pkg, stream), subject, first_signal: signal, first_at: t - ago * MIN,
       feed_at: signal === "feed" ? t - ago * MIN : feedAfter && t - (ago - feedAfter) * MIN, sweep_at: signal === "sweep" ? t - ago * MIN : null, is_head: 1,
+      listed: !["rhdf5", "scater"].includes(pkg),
     });
     s.commits = [
       commit("limma", "devel", 2, "feed", "Speed up lmFit for large designs"),
@@ -84,7 +85,7 @@ export function run(kind, receive) {
   const names = ["GSVA", "biomaRt", "tximport", "AnnotationDbi", "Gviz"];
   setInterval(() => {
     const a = about(names[Math.floor(Math.random() * names.length)], Math.random() < 0.7 ? "devel" : "release");
-    s.commits = [{ ...a, subject: "Update vignette", first_signal: "feed", first_at: Date.now(), feed_at: Date.now(), sweep_at: null, is_head: 1 }, ...s.commits].slice(0, 12);
+    s.commits = [{ ...a, subject: "Update vignette", first_signal: "feed", first_at: Date.now(), feed_at: Date.now(), sweep_at: null, is_head: 1, listed: false }, ...s.commits].slice(0, 12);
     s.would_build = [{ ...a, at: Date.now(), signal: "feed" }, ...s.would_build].slice(0, 12);
     s.today.commits++;
     s.today.would_build++;
