@@ -1,0 +1,207 @@
+// What to build, and what a run's events mean. Pure functions: no storage, network or clock.
+
+export type Stream = "devel" | "release";
+export const STREAMS: Stream[] = ["devel", "release"];
+export type Mode = "dry-run" | "live";
+export type Reason = "commit" | "epoch" | "manual" | "retry";
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+/** What identifies a build of one package in one stream. */
+export interface BuildKey {
+  sha: string;
+  epoch: number;
+}
+
+/**
+ * The rule: build when the wanted key differs from the last one acted on. `last` is the last
+ * attempt's key or, before any attempt, the baseline recorded at first sight.
+ */
+export function whyBuild(wanted: BuildKey, last: BuildKey): "commit" | "epoch" | null {
+  if (wanted.sha !== last.sha) return "commit";
+  return wanted.epoch !== last.epoch ? "epoch" : null;
+}
+
+// ---- Runs and jobs, as GitHub reports them (webhooks and REST use the same fields) ----
+
+/** Position in queued -> in_progress -> completed. GitHub has several names for "not started". */
+export function statusRank(status: string): 0 | 1 | 2 {
+  return status === "completed" ? 2 : status === "in_progress" ? 1 : 0;
+}
+
+export interface RunState {
+  run_attempt: number;
+  status: string;
+}
+
+/**
+ * Whether an event moves a run (or a job) forward. Webhooks are repeated and arrive out of order,
+ * so an event only counts if it is from a later attempt, or further along in the same one.
+ */
+export function isNewer(event: RunState, known: RunState | null): boolean {
+  if (!known) return true;
+  if (event.run_attempt !== known.run_attempt) return event.run_attempt > known.run_attempt;
+  return statusRank(event.status) > statusRank(known.status);
+}
+
+export const STAGES = ["source", "linux-x86_64", "linux-arm64", "windows", "macos", "wasm", "bioccheck", "container"] as const;
+export type Stage = (typeof STAGES)[number];
+
+/** The dashboard column a job of build-package.yml belongs to; null for the workflow's own plumbing. */
+export function stageOf(jobName: string): Stage | "resolve" | null {
+  if (/(^| \/ )resolve$/.test(jobName)) return "resolve";
+  if (/Source pkg/i.test(jobName)) return "source";
+  if (/for Linux/i.test(jobName)) return /arm64/.test(jobName) ? "linux-arm64" : "linux-x86_64";
+  if (/for Windows/i.test(jobName)) return "windows";
+  if (/for macOS/i.test(jobName)) return "macos";
+  if (/for Wasm/i.test(jobName)) return "wasm";
+  if (/Bioconductor Checks/i.test(jobName)) return "bioccheck";
+  if (/bioconductor_docker/i.test(jobName)) return "container";
+  return null;
+}
+
+export interface GithubJob {
+  id: number;
+  run_id: number;
+  run_attempt: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  steps?: { name: string; conclusion: string | null }[];
+}
+
+/** A job as stored: enough to draw its cell and to judge the run. */
+export interface Job {
+  name: string;
+  run_attempt: number;
+  status: string;
+  conclusion: string | null;
+  started_at: number | null;
+  completed_at: number | null;
+  /** 1 when the machine failed rather than the package. */
+  lost: number;
+  /** From the job's "Conclude: config: R: verdict: artifact" step, e.g. OK, NOTE, WARNING, ERROR. */
+  verdict: string | null;
+}
+
+/**
+ * Whether a finished job failed for a reason that says nothing about the package: it was cancelled,
+ * its runner never started or was lost (then no step is marked failed), or its container did not
+ * start. A job stopped by its own time limit also ends as "cancelled"; the shortest limit in the
+ * workflow is an hour, so a job cancelled after that counts as the package's own timeout.
+ */
+export function isLost(job: GithubJob): boolean {
+  if (job.status !== "completed") return false;
+  const ran = Date.parse(job.completed_at ?? "") - Date.parse(job.started_at ?? "");
+  if (job.conclusion === "cancelled") return !(ran >= HOUR);
+  if (job.conclusion === "startup_failure" || job.conclusion === "stale") return true;
+  if (job.conclusion !== "failure") return false;
+  const failed = job.steps?.find((s) => s.conclusion === "failure");
+  return !failed || /^(Set up job|Initialize containers)$/.test(failed.name);
+}
+
+export function jobVerdict(job: GithubJob): string | null {
+  for (const step of job.steps ?? []) {
+    const m = step.name.match(/^Conclude: [^:]+: [^:]*: ([A-Z]+):/);
+    if (m) return m[1]!;
+  }
+  return null;
+}
+
+/** The latest attempt of each job: "re-run failed jobs" repeats only some of them. */
+function latestJobs<T extends Job>(jobs: T[]): T[] {
+  const byName = new Map<string, T>();
+  for (const job of jobs) {
+    const known = byName.get(job.name);
+    if (!known || job.run_attempt > known.run_attempt) byName.set(job.name, job);
+  }
+  return [...byName.values()];
+}
+
+const failed = (job: Job) => job.conclusion === "failure" || job.conclusion === "timed_out" || job.conclusion === "cancelled" || job.conclusion === "startup_failure" || job.conclusion === "stale";
+
+export type Verdict = "passed" | "failed" | "infrastructure";
+
+/**
+ * A run is an infrastructure failure when something other than the package stopped it and no job
+ * failed on the package's account: with a real error present, a retry would only repeat it.
+ */
+export function judgeRun(conclusion: string | null, jobs: Job[]): Verdict {
+  if (conclusion === "success") return "passed";
+  const failures = latestJobs(jobs).filter(failed);
+  if (failures.some((j) => !j.lost && stageOf(j.name) && stageOf(j.name) !== "resolve")) return "failed";
+  const stopped = conclusion === "startup_failure" || conclusion === "cancelled" || conclusion === "stale";
+  // resolve only looks up a commit that exists, so its failure is never the package's.
+  const lost = failures.some((j) => stageOf(j.name) === "resolve" || (j.lost && stageOf(j.name)));
+  return stopped || lost ? "infrastructure" : "failed";
+}
+
+/** Whether the known jobs can explain how the run ended; if not, ask GitHub before judging. */
+export function jobsExplain(conclusion: string | null, jobs: Job[]): boolean {
+  if (!jobs.length || jobs.some((j) => j.status !== "completed")) return false;
+  return conclusion === "success" || jobs.some(failed);
+}
+
+export type CellState = "waiting" | "queued" | "running" | "passed" | "failed" | "lost" | "none";
+export interface Cell {
+  stage: Stage;
+  state: CellState;
+  verdict: string | null;
+  started_at: number | null;
+  completed_at: number | null;
+}
+
+const CELL_ORDER: CellState[] = ["failed", "lost", "running", "queued", "passed", "none"];
+const VERDICTS = ["FAIL", "ERROR", "WARNING", "NOTE", "OK"];
+
+function jobCell(job: Job): CellState {
+  if (statusRank(job.status) === 0) return "queued";
+  if (statusRank(job.status) === 1) return "running";
+  if (job.lost) return "lost";
+  if (job.conclusion === "skipped") return "none";
+  return job.conclusion === "success" || job.conclusion === "neutral" ? "passed" : "failed";
+}
+
+/** One cell per stage. Several jobs (R release and devel, two architectures) share one; the worst shows. */
+export function stageCells(allJobs: Job[], runDone: boolean): Cell[] {
+  const jobs = latestJobs(allJobs);
+  const fannedOut = jobs.some((j) => !["source", "resolve", null].includes(stageOf(j.name)));
+  return STAGES.map((stage) => {
+    const mine = jobs.filter((j) => stageOf(j.name) === stage);
+    if (!mine.length) {
+      // A package without compiled code has no arm64 Linux job: known once the other jobs exist.
+      const none = runDone || (stage === "linux-arm64" && fannedOut);
+      return { stage, state: none ? "none" : "waiting", verdict: null, started_at: null, completed_at: null };
+    }
+    const states = mine.map(jobCell);
+    const starts = mine.flatMap((j) => (j.started_at === null || jobCell(j) === "queued" ? [] : [j.started_at]));
+    const ends = mine.map((j) => j.completed_at);
+    return {
+      stage,
+      state: CELL_ORDER.find((s) => states.includes(s)) ?? "waiting",
+      verdict: VERDICTS.find((v) => mine.some((j) => j.verdict === v)) ?? null,
+      started_at: starts.length ? Math.min(...starts) : null,
+      completed_at: ends.some((e) => e === null) ? null : Math.max(...(ends as number[])),
+    };
+  });
+}
+
+// ---- Delivery ----
+
+export const DELIVERY_GRACE = 30 * MINUTE;
+
+/** When to look for the registry's receipt again; null once it is not worth asking. */
+export function nextReceiptCheck(now: number, finishedAt: number): number | null {
+  const age = now - finishedAt;
+  if (age < 10 * MINUTE) return now + MINUTE;
+  if (age < 2 * HOUR) return now + 10 * MINUTE;
+  return age < 48 * HOUR ? now + HOUR : null;
+}
+
+/** Nearest-rank percentile of an ascending list. */
+export function percentile(sorted: number[], p: number): number | null {
+  return sorted.length ? sorted[Math.max(0, Math.ceil((p / 100) * sorted.length) - 1)]! : null;
+}

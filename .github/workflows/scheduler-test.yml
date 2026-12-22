@@ -1,0 +1,35 @@
+name: scheduler / test
+# Unit tests, types and bundling of the build scheduler (scheduler/). Deploys nothing.
+on:
+  push:
+    branches: [main]
+    paths: ['scheduler/**', '.github/workflows/scheduler-test.yml']
+  pull_request:
+    paths: ['scheduler/**', '.github/workflows/scheduler-test.yml']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: scheduler
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: scheduler/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run check:deploy

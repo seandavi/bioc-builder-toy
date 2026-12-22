@@ -1,0 +1,22 @@
+{
+  "name": "bioc-scheduler",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "scripts": {
+    "dev": "wrangler dev",
+    "demo": "echo Open http://127.0.0.1:8788/?demo=1 && python3 -m http.server 8788 --bind 127.0.0.1 --directory public",
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc -p . --noEmit",
+    "check:deploy": "wrangler deploy --dry-run"
+  },
+  "dependencies": {
+    "hono": "^5.0.4"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@types/node": "^22.0.0",
+    "typescript": "^7.1.2",
+    "wrangler": "^4.176.2"
+  }
+}
