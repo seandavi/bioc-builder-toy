@@ -20,26 +20,32 @@ builds nothing.
 - **Decides**: a build is wanted when the package's commit or the stream's *epoch* differs from the
   last one acted on. The first sight of a package only records where it stands. Decisions made in
   dry run count as acted on, so going live does not start a backlog.
-  - There is at most one automatic build per package, branch, commit and epoch, plus one retry after
-    an infrastructure failure. The primary key of the table `build_keys` enforces it, also when a
-    branch goes back to an earlier commit. Only a build asked for by hand can repeat one.
-  - What is queued is dropped when the head, the epoch, the release branch or the build list changes,
-    and checked against all four again just before it is sent. The head is the one git last reported,
-    at most minutes old if the feed works. A manual build that has not started follows the branch to
-    the newer commit.
+  - There is one automatic build per package, branch, commit and epoch, ever. The primary key of the
+    table `build_keys` enforces it, also when a branch goes back to an earlier commit. Nothing is
+    retried: after any failure, only a build asked for by hand repeats one.
+  - What is queued is dropped when the head, the epoch, the release branch or the build list changes.
+    A manual build that has not started follows the branch to the newer commit.
 - **Dispatches** `build-package.yml` on `main`, only for packages in
-  [`build-list.json`](build-list.json) and only in live mode. One run at a time per package and stream.
+  [`build-list.json`](build-list.json) and only in live mode. One run at a time per package and branch.
+  - Just before it sends a build, the scheduler asks git for the branch head. If that is a newer
+    commit, the newer one is built instead. If git does not answer or has no such branch, nothing is
+    sent and it asks again 5 minutes later.
   - If a dispatch gets no answer, the scheduler looks for its run by id. If there is none after 10
-    minutes, the build **needs review**: it is not sent again by itself, gives up its slot but keeps
-    its commit from being built, and a person resolves it (below). A run that shows up after all is
-    picked up.
+    minutes, the build **needs review**. It is never sent again by itself, and nothing else is sent
+    for that package and branch until a person resolves it (below). Because it may be running, it
+    keeps its slot until then, so a few of these stop all building: look at them soon. A run that
+    shows up within a day is picked up.
 - **Follows** runs through GitHub webhooks, and asks GitHub about a run it has not heard of for 10
-  minutes. Only runs of that workflow, dispatched on `main`, are taken for its own.
-- **Judges** a run when it has ended, from GitHub's full list of the attempt's jobs. BiocCheck is
-  advisory: its result is shown, and a run in which nothing else failed has passed.
-- **Retries** once after an infrastructure failure: the run was cancelled or never started, a runner
-  was lost, or GitHub refused the dispatch. If any job failed because of the package, there is no
-  retry. A job that stopped at its time limit counts as the package's failure.
+  minutes. Only runs of that workflow, dispatched on `main`, are taken for its own. A run that has
+  ended frees its slot at once. If someone re-runs it on GitHub, the same build is updated. When
+  GitHub asks for a pause (`Retry-After` or its rate-limit headers), nothing is asked of it until then.
+- **Judges** a run when it has ended, from GitHub's full list of the attempt's jobs. If GitHub has not
+  listed them all within a day, the result is *unknown*. BiocCheck is advisory: its result is shown,
+  and a run that failed for nothing else has passed.
+- **Tells machine failures apart**: the run was cancelled or never started, or a runner was lost, and
+  no job failed because of the package. A dispatch that GitHub refused is shown as *did not start*.
+  Neither is repeated by itself; use `/admin/build`. A job that stopped at its time limit counts as the
+  package's failure.
 - **Checks delivery**: asks the registry for its receipt after a run ends, and shows the build as
   undelivered if there is none after 30 minutes. Nothing is decided from this.
 
@@ -61,14 +67,15 @@ Everything here is public and read-only.
 One Durable Object does the scheduling and answers these, so the public is kept away from it:
 
 - The JSON answers come from the cache of the nearest Cloudflare data center: 5 seconds for the state
-  and decisions, 60 for the report. Unknown query parameters are ignored.
-- What the cache cannot answer is limited to 60 requests a minute per viewer and route. A viewer is
-  an IPv4 address or an IPv6 /64.
+  and decisions, 60 for the report. Unknown query parameters are ignored. That cache does nothing on
+  `workers.dev`, so each instance of the Worker also holds the state and the report that long.
+- What this cannot answer, and every connection to `/live`, is limited per data center: to 60
+  requests a minute per viewer and route, and to 600 for all viewers together. A viewer is an IPv4
+  address or an IPv6 /64.
+- The object draws its snapshot once per change and gives the same text to everyone who asks.
 - `/live` takes 200 viewers, 8 per address. A page that has not pinged for 3 minutes is dropped, and
   one that sends anything but a ping is cut off. Without a place, the page reads `/api/state` every 15
   seconds and says so.
-- Cloudflare's cache does nothing on `workers.dev`. There only the request limit protects the object,
-  so give the Worker a custom domain before publishing its address.
 
 ## Settings
 
@@ -84,22 +91,25 @@ Kept in the Durable Object and changed with `POST /admin/...`, a JSON body and
 | `/admin/versions` | `{"release": "3.24", "devel": "3.25"}` | After a Bioconductor release. The new branch starts from baselines, and what is queued for the old one is dropped |
 | `/admin/build` | `{"package": "limma", "stream": "devel"}` | Build the current head now, whatever was tried before. Build list only. If that commit is already queued, it moves to the front |
 | `/admin/resolve` | `{"id": "limma-1a2b3c4d-5e6f7a8b", "action": "adopt", "run_id": 123}` | For a build that needs review: follow this run. The run must carry the id in its title |
-| | `{"id": "...", "action": "resend"}` | No run started: send it again, if its commit is still the head |
-| | `{"id": "...", "action": "close"}` | No run started: leave it |
+| | `{"id": "...", "action": "close"}` | No run started: give it up for good. To build the commit after all, use `/admin/build` next |
 
-Before `resend` or `close`, look for the id in the titles of the
+Before `close`, look for the id in the titles of the
 [workflow's runs](https://github.com/seandavi/bioc-builder-toy/actions/workflows/build-package.yml):
-after either, a run that does turn up is not followed.
+a run that turns up afterward is not followed, and its slot has been given away.
 
 The scheduler reads the versions in bioconductor.org's `config.yaml` daily. If they differ from its
 own, the dashboard says so and nothing changes until someone calls `/admin/versions`.
 
 `build-list.json` is an array of package names, e.g. `["limma", "edgeR"]`, 20 at most: with more,
 nothing is dispatched and the page says why. It is empty until the maintainer fills it, and a change
-takes effect with the next deploy.
+takes effect with the next deploy. What is queued for a package taken off the list is dropped then.
 
 History is kept for a year and up to 50,000 decisions, 50,000 commits and 5,000 builds. What prevents
-repeated builds is stored apart and does not depend on it.
+repeated builds is stored apart and never deleted.
+
+The tables are in `src/schema.ts`. A change that a database in use has to be converted for gets a new
+version number and a step in `migrate()`, which runs when the object starts.
+`test/fixtures/database-b7e297b.json` is a database made by the first deployed version.
 
 ## Secrets
 

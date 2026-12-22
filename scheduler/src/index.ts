@@ -10,6 +10,8 @@ interface Env {
   SCHEDULER: DurableObjectNamespace<Scheduler>;
   /** Requests per viewer and route that may go past the cache; the numbers are in wrangler.jsonc. */
   PUBLIC_LIMIT: RateLimit;
+  /** The same for all viewers together. */
+  TOTAL_LIMIT: RateLimit;
   GITHUB_DISPATCH_TOKEN?: string;
   GITHUB_WEBHOOK_SECRET?: string;
   ADMIN_KEY?: string;
@@ -35,12 +37,17 @@ function refuseSocket(reason: string): Response {
   return new Response(null, { status: 101, webSocket: client });
 }
 
+/** The inside of a JSON object whose values are JSON text already. */
+const members = (texts: Record<string, string>) => Object.entries(texts).map(([name, text]) => `${JSON.stringify(name)}:${text}`).join();
+
 export class Scheduler extends DurableObject<Env> {
   protected core: SchedulerCore;
+  /** The snapshot's sections as JSON text: drawn once per change, however many ask. Null: out of date. */
+  private drawn: Record<string, string> | null = null;
   /** The sections last sent, to send only what changed. Lost on hibernation: then all are sent. */
   private sent: Record<string, string> = {};
-  /** Answers to public requests, kept briefly: each data center has its own cache in front of this. */
-  private answers = new Map<string, { until: number; text: string }>();
+  /** The feed report, kept for a minute. */
+  private lastReport = { until: 0, text: "" };
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -87,19 +94,16 @@ export class Scheduler extends DurableObject<Env> {
     await this.schedule();
   }
 
-  private answer(name: string, seconds: number, make: () => unknown): string {
-    const known = this.answers.get(name);
-    if (known && known.until > Date.now()) return known.text;
-    // JSON text rather than objects: every caller serializes it anyway.
-    const text = JSON.stringify(make());
-    this.answers.set(name, { until: Date.now() + seconds * 1000, text });
-    return text;
+  private sections() {
+    return (this.drawn ??= Object.fromEntries(Object.entries(this.core.snapshot()).map(([name, value]) => [name, JSON.stringify(value)])));
   }
+  // These answer with JSON text rather than objects: every caller serializes it anyway.
   state() {
-    return this.answer("state", 2, () => ({ now: Date.now(), ...this.core.snapshot() }));
+    return `{"now":${Date.now()},${members(this.sections())}}`;
   }
   report() {
-    return this.answer("report", 60, () => this.core.dryRunReport());
+    if (this.lastReport.until <= Date.now()) this.lastReport = { until: Date.now() + MINUTE, text: JSON.stringify(this.core.dryRunReport()) };
+    return this.lastReport.text;
   }
   decisions(before: number | null, limit: number, pkg: string | null) {
     return JSON.stringify(this.core.decisions(before, limit, pkg));
@@ -141,7 +145,7 @@ export class Scheduler extends DurableObject<Env> {
     const { 0: socket, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server, [client]);
     server.serializeAttachment(Date.now());
-    server.send(JSON.stringify({ type: "snapshot", now: Date.now(), sections: this.core.snapshot() }));
+    server.send(`{"type":"snapshot","now":${Date.now()},"sections":{${members(this.sections())}}}`);
     return new Response(null, { status: 101, webSocket: socket });
   }
 
@@ -154,20 +158,17 @@ export class Scheduler extends DurableObject<Env> {
   }
 
   private broadcast() {
+    this.drawn = null;
     const sockets = this.viewers();
     if (!sockets.length) {
       this.sent = {}; // the next viewer starts from a snapshot, which `sent` would not describe
       return;
     }
-    const sections: Record<string, unknown> = {};
-    for (const [name, value] of Object.entries(this.core.snapshot())) {
-      const text = JSON.stringify(value);
-      if (this.sent[name] === text) continue;
-      this.sent[name] = text;
-      sections[name] = value;
-    }
-    if (!Object.keys(sections).length) return;
-    const message = JSON.stringify({ type: "delta", now: Date.now(), sections });
+    const sections = this.sections();
+    const changed = Object.fromEntries(Object.entries(sections).filter(([name, text]) => this.sent[name] !== text));
+    this.sent = sections;
+    if (!Object.keys(changed).length) return;
+    const message = `{"type":"delta","now":${Date.now()},"sections":{${members(changed)}}}`;
     for (const socket of sockets) {
       try {
         socket.send(message);
@@ -194,20 +195,30 @@ export class Scheduler extends DurableObject<Env> {
 const scheduler = (env: Env) => env.SCHEDULER.get(env.SCHEDULER.idFromName("main"), { locationHint: "enam" });
 const viewer = (c: Context) => clientKey(c.req.header("cf-connecting-ip"));
 const allowed = async (c: Context<{ Bindings: Env }>, route: string) => (await c.env.PUBLIC_LIMIT.limit({ key: `${route} ${viewer(c)}` })).success;
+/** Whether a public request may go on to the object: limited per viewer first, so that one alone cannot use up what all share. */
+const admitted = async (c: Context<{ Bindings: Env }>, route: string) => (await allowed(c, route)) && (await c.env.TOTAL_LIMIT.limit({ key: "public" })).success;
+
+/** Answers held by this instance of the Worker, because Cloudflare's cache does nothing on workers.dev. */
+const held = new Map<string, { until: number; text: string }>();
 
 /**
- * A public answer from this data center's cache. `path` names the answer, not the request, so that
- * extra or reordered query parameters cannot get past the cache. What does get past it is limited
- * per viewer before it reaches the object. (The cache does nothing on workers.dev; the limit does.)
+ * A public answer, from memory or this data center's cache if possible. `path` names the answer, not
+ * the request, so that extra or reordered query parameters cannot get past them. What does get past
+ * is limited before it reaches the object.
  */
 async function cached(c: Context<{ Bindings: Env }>, path: string, seconds: number, make: () => Promise<string>): Promise<Response> {
+  const answer = (text: string) => new Response(text, {
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": `public, max-age=${seconds}`, "access-control-allow-origin": "*" },
+  });
+  const known = held.get(path);
+  if (known && known.until > Date.now()) return answer(known.text);
   const key = new URL(path, c.req.url).href;
   const hit = await caches.default.match(key);
   if (hit) return hit;
-  if (!(await allowed(c, path.split("?")[0]!))) return c.json({ error: "too many requests; try again in a minute" }, 429, { "retry-after": "60" });
-  const response = new Response(await make(), {
-    headers: { "content-type": "application/json; charset=utf-8", "cache-control": `public, max-age=${seconds}`, "access-control-allow-origin": "*" },
-  });
+  if (!(await admitted(c, path.split("?")[0]!))) return c.json({ error: "too many requests; try again in a minute" }, 429, { "retry-after": "60" });
+  const text = await make();
+  if (!path.includes("?")) held.set(path, { until: Date.now() + seconds * 1000, text }); // only the few fixed ones
+  const response = answer(text);
   c.executionCtx.waitUntil(caches.default.put(key, response.clone()));
   return response;
 }
@@ -226,7 +237,7 @@ app.get("/api/decisions", (c) => {
 });
 app.get("/live", async (c) => {
   if (c.req.header("upgrade")?.toLowerCase() !== "websocket") return c.json({ error: "this is a WebSocket; see /api/state" }, 426);
-  if (!(await allowed(c, "/live"))) return refuseSocket("too many connections");
+  if (!(await admitted(c, "/live"))) return refuseSocket("too many connections");
   return scheduler(c.env).fetch(c.req.raw);
 });
 

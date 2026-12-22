@@ -57,7 +57,7 @@ export function run(kind, receive) {
     ];
     const unclear = about("Rhtslib", "release");
     s.review = [{ ...unclear, id: `Rhtslib-${unclear.sha.slice(0, 8)}-${hex(8)}`, state: "review", dispatched_at: t - 26 * MIN, run_id: null, detail: null }];
-    s.queue = [["S4Vectors", "devel", "commit", "a free slot"], ["BiocParallel", "release", "retry", "this package's current run"], ["IRanges", "devel", "epoch", "a free slot"]]
+    s.queue = [["S4Vectors", "devel", "commit", "a free slot"], ["BiocParallel", "release", "commit", "this package's current run"], ["IRanges", "devel", "epoch", "a free slot"]]
       .map(([p, stream, reason, waits_for], i) => ({ ...about(p, stream, reason), epoch: 2, state: "queued", queued_at: t - (9 - 3 * i) * MIN, waits_for }));
     s.queued = 3;
     const states = (text) => STAGES.map((stage, i) => cell(stage, { p: "passed", a: "advice", f: "failed", l: "lost", "-": "none" }[text[i]], t, 0));
@@ -67,6 +67,7 @@ export function run(kind, receive) {
       done(about("edgeR", "release"), 41, 31, "passed", "delivered", "ppppppp"),
       done(about("Rsamtools", "devel"), 66, 38, "failed", "delivered", "ppfp-pp"),
       done(about("SummarizedExperiment", "devel", "epoch"), 95, 17, "passed", "undelivered", "pp-p-pp"),
+      done(about("Biostrings", "release"), 118, 22, "unknown", "delivered", "pp-----"),
       done(about("rtracklayer", "devel"), 140, 9, "infrastructure", "delivered", "pp-l-pp"),
       done(about("BiocGenerics", "devel"), 171, 0, "dispatch-error", null, "-------", { run_id: null, started_at: null, detail: "GitHub refused the dispatch: 422 Unexpected inputs" }),
     ];

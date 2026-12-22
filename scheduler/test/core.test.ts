@@ -1,5 +1,6 @@
 // The scheduler on a real SQLite database, with the network and the clock replaced.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { KEEP_ROWS, SchedulerCore, type GithubRun } from "../src/core.ts";
@@ -25,13 +26,21 @@ class World {
   gitBroken = (_pkg: string) => false;
   gitRequests = 0;
   githubDown = false;
+  /** Something that happens while this request is under way. */
+  meanwhile: (url: string) => void = () => {};
   db = new DatabaseSync(":memory:");
   core: SchedulerCore;
 
-  constructor(options: { token?: string; buildList?: string[] } = {}) {
+  constructor(options: { token?: string; buildList?: string[]; statements?: string[]; now?: number } = {}) {
+    for (const statement of options.statements ?? []) this.db.exec(statement);
+    this.now = options.now ?? this.now;
     this.core = new SchedulerCore({
       sql: (query, ...args) => this.db.prepare(query).all(...args) as Record<string, any>[],
-      fetch: async (url, init) => this.answer(url, init),
+      fetch: async (url, init) => {
+        const response = this.answer(url, init);
+        this.meanwhile(url);
+        return response;
+      },
       now: () => this.now,
       buildList: options.buildList ?? ["limma", "edgeR"],
       githubToken: "token" in options ? options.token : "t",
@@ -110,6 +119,10 @@ class World {
   decisions(kind: string) {
     return this.core.decisions(null, 200, null).decisions.filter((d) => d.kind === kind);
   }
+  /** The same database, in a Worker deployed with another build list. */
+  redeploy(buildList: string[]) {
+    this.core = new SchedulerCore({ ...(this.core as any).deps, buildList });
+  }
   attempts() {
     return this.db.prepare("SELECT * FROM attempts ORDER BY rowid").all() as any[];
   }
@@ -123,6 +136,8 @@ async function live(options?: { buildList?: string[] }) {
   return w;
 }
 const ownError = [{ name: "build / source", conclusion: "failure", steps: [{ name: "Build", conclusion: "failure" }] }];
+/** What was sent, as package and the first letter of the commit. */
+const sent = (w: World) => w.dispatches.map((d) => `${d.inputs.repository.split("/").pop()} ${d.inputs.ref[0]}`);
 const lostRunner = [{ name: "build / source", conclusion: "failure", steps: [{ name: "Build", conclusion: null }] }];
 
 test("first sight is a baseline; a new commit would build once, whoever finds it", async () => {
@@ -183,25 +198,28 @@ test("live: dispatches only build-list packages, with the inputs build-package.y
   assert.deepEqual(w.decisions("would-build").map((d) => d.package), ["edgeR"]);
 });
 
-test("a package's own failure is not retried; an infrastructure failure is, once", async () => {
+test("no failure is repeated by itself, not even a machine's: a person builds it again", async () => {
   const w = await live();
-  w.devel.limma = sha("d");
-  await w.pass(4 * HOUR);
-  w.finish(w.runs[0]!, "failure", ownError);
-  await w.pass(5 * HOUR);
-  assert.equal(w.attempts()[0].verdict, "failed");
-  assert.equal(w.dispatches.length, 1);
-
-  w.devel.limma = sha("e");
-  await w.pass(4 * HOUR);
-  w.finish(w.runs[1]!, "failure", lostRunner);
-  await w.pass(HOUR);
-  assert.equal(w.dispatches.length, 3);
-  assert.deepEqual([w.attempts()[2].reason, w.attempts()[2].retry_of, w.attempts()[2].sha], ["retry", w.attempts()[1].id, sha("e")]);
-  w.finish(w.runs[2]!, "cancelled", []);
+  const verdicts = [];
+  for (const [c, end] of [["d", ownError], ["e", lostRunner], ["f", null]] as const) {
+    w.devel.limma = sha(c);
+    await w.pass(4 * HOUR);
+    if (end) w.finish(w.runs.at(-1)!, "failure", end);
+    else w.finish(w.runs.at(-1)!, "cancelled");
+    await w.pass(5 * HOUR);
+    verdicts.push(w.core.snapshot().recent[0]!.verdict);
+  }
+  w.onDispatch = () => Response.json({ message: "Unexpected inputs" }, { status: 422 });
+  w.devel.limma = sha("1");
   await w.pass(9 * HOUR);
-  assert.equal(w.attempts()[2].verdict, "infrastructure");
-  assert.equal(w.dispatches.length, 3);
+  assert.deepEqual([...verdicts, w.core.snapshot().recent[0]!.verdict], ["failed", "infrastructure", "infrastructure", "dispatch-error"]);
+  w.devel.limma = sha("e"); // back to the one a lost machine kept from being built
+  await w.pass(5 * HOUR);
+  assert.deepEqual(sent(w), ["limma d", "limma e", "limma f", "limma 1"]);
+  assert.equal(w.attempts().length, 4, "nor is it queued");
+  await w.core.buildNow("limma", "devel");
+  await w.pass(MINUTE);
+  assert.deepEqual([sent(w).at(-1), w.attempts().at(-1).reason], ["limma e", "manual"]);
 });
 
 test("a run that ends before its failing job is reported is judged from GitHub's job list", async () => {
@@ -277,8 +295,8 @@ test("a refused credential keeps the queue and backs off; a refused build is a d
   const tries = w.dispatches.length;
   w.onDispatch = () => Response.json({ message: "Unexpected inputs" }, { status: 422 });
   await w.pass(HOUR);
-  assert.equal(w.dispatches.length - tries, 2);
-  assert.deepEqual(w.attempts().map((a) => a.verdict), ["dispatch-error", "dispatch-error"]);
+  assert.equal(w.dispatches.length - tries, 1);
+  assert.deepEqual(w.attempts().map((a) => a.verdict), ["dispatch-error"]);
 });
 
 test("webhooks: repeated and out-of-order events, a job before its run, and a re-run", async () => {
@@ -468,6 +486,18 @@ test("sweep: single failures are read again at the end; a server that is down do
   assert.deepEqual([last.checked, last.unread], [0, 1002]);
 });
 
+test("sweep: new heads found in a batch that mostly fails are counted, once", async () => {
+  const w = new World();
+  await w.pass(HOUR);
+  w.devel.edgeR = sha("e");
+  w.gitBroken = (pkg) => pkg.startsWith("zz");
+  for (let i = 0; !w.core.snapshot().status.sweep && i < 300; i++) await w.pass(MINUTE);
+  assert.equal(w.core.snapshot().status.sweep!.checked, 0, "its first pass failed");
+  w.gitBroken = () => false;
+  await w.pass(HOUR);
+  assert.equal(w.core.snapshot().status.last_sweep!.found, 1);
+});
+
 test("a git answer that is not an advertisement counts as unread, not as a missing repository", async () => {
   const w = new World();
   const answer = w.answer.bind(w);
@@ -529,7 +559,15 @@ test("the key is unique in the database itself, and a manual build is the except
   w.devel.limma = sha("d");
   await w.pass(4 * HOUR);
   const key = w.db.prepare("SELECT * FROM build_keys WHERE sha = ? AND claim = 'auto'").get(sha("d")) as any;
-  assert.throws(() => w.db.prepare("INSERT INTO build_keys VALUES (?, ?, ?, ?, ?, 0)").run(key.package, key.branch, key.sha, key.epoch, "auto"), /UNIQUE/);
+  const take = w.db.prepare("INSERT INTO build_keys VALUES (?, ?, ?, ?, ?, 0)");
+  assert.throws(() => take.run(key.package, key.branch, key.sha, key.epoch, "auto"), /UNIQUE/);
+  w.core.setSettings({ paused: true });
+  w.devel.edgeR = sha("e");
+  await w.pass(4 * HOUR);
+  take.run("edgeR", "devel", sha("e"), 1, "auto"); // as if it had been sent
+  w.core.setSettings({ paused: false });
+  await w.pass(MINUTE);
+  assert.deepEqual([w.attempts()[1].state, w.dispatches.length], ["superseded", 1]);
   w.finish(w.runs[0]!, "failure", ownError);
   await w.core.buildNow("limma", "devel");
   await w.pass(5 * MINUTE);
@@ -549,24 +587,6 @@ test("a commit superseded before it started is built when the branch goes back t
   assert.deepEqual(w.dispatches.map((d) => d.inputs.ref), [sha("d")]);
 });
 
-test("a retry that a newer commit replaced is made up for when the branch goes back, once", async () => {
-  const w = await live();
-  w.devel.limma = sha("d");
-  await w.pass(4 * HOUR);
-  w.core.setSettings({ paused: true });
-  w.finish(w.runs[0]!, "failure", lostRunner);
-  await w.pass(5 * MINUTE);
-  for (const c of ["e", "d"]) {
-    w.devel.limma = sha(c);
-    await w.pass(4 * HOUR);
-  }
-  w.core.setSettings({ paused: false });
-  await w.pass(MINUTE);
-  assert.deepEqual(w.attempts().map((a) => [a.reason, a.state]), [["commit", "finished"], ["retry", "superseded"], ["commit", "superseded"], ["retry", "running"]]);
-  w.finish(w.runs[1]!, "failure", lostRunner);
-  await w.pass(9 * HOUR);
-  assert.equal(w.dispatches.length, 2);
-});
 
 // ---- Uncertain dispatches ----
 
@@ -580,17 +600,59 @@ async function inReview() {
   return { w, id: w.attempts()[0].id as string };
 }
 
-test("an unclear dispatch goes to review: it is never sent again, holds its key and no slot", async () => {
+test("an unclear dispatch goes to review: it is never sent again, and keeps its slot until a person resolves it", async () => {
   const { w, id } = await inReview();
   w.core.setSettings({ max_active: 1 });
   assert.deepEqual(w.attempts().map((a) => a.state), ["review"]);
-  assert.equal(w.core.snapshot().review[0]!.id, id);
-  assert.match(w.core.snapshot().review[0]!.detail!, /no run found in 10 minutes/);
+  const [shown] = w.core.snapshot().review;
+  assert.equal(shown!.id, id);
+  assert.match(shown!.detail!, /no run found in 10 minutes/);
   await assert.rejects(w.core.buildNow("limma", "devel"), /resolve it first/);
   w.devel.edgeR = sha("e");
-  await w.pass(26 * HOUR);
-  assert.deepEqual(w.dispatches.map((d) => d.inputs.ref), [sha("d"), sha("e")], "the other package had the only slot");
-  assert.equal(w.attempts()[0].state, "review");
+  w.feed.unshift({ package: "edgeR", sha: sha("e") });
+  await w.pass(30 * HOUR);
+  assert.deepEqual(sent(w), ["limma d"]);
+  assert.equal(w.core.snapshot().queue[0]!.waits_for, "a free slot");
+  await w.core.resolveReview(id, "close", undefined);
+  await w.pass(10 * MINUTE);
+  assert.deepEqual(sent(w), ["limma d", "edgeR e"]);
+});
+
+test("three unclear dispatches that did start leave no room for a fourth run", async () => {
+  const w = await live({ buildList: ["p1", "p2", "p3", "p4"] });
+  w.onDispatch = () => { throw new DOMException("timed out", "TimeoutError"); };
+  for (const p of ["p1", "p2", "p3", "p4"]) w.devel[p] = sha("a");
+  await w.pass(4 * HOUR); // baselines
+  for (const p of ["p1", "p2", "p3", "p4"]) w.devel[p] = sha("b");
+  w.feed = ["p1", "p2", "p3", "p4"].map((p) => ({ package: p, sha: sha("b") }));
+  await w.pass(2 * HOUR);
+  assert.deepEqual(w.attempts().map((a) => a.state), ["review", "review", "review", "queued"]);
+  assert.equal(w.dispatches.length, 3);
+  await w.core.resolveReview(w.attempts()[0].id, "close", undefined);
+  await w.pass(MINUTE);
+  assert.equal(w.dispatches.length, 4, "a person freed the slot");
+});
+
+test("while a package waits for review nothing newer is sent for its branch, but another branch is free", async () => {
+  const w = await live();
+  w.onDispatch = () => new Response("", { status: 502 });
+  w.release.limma = sha("d");
+  await w.pass(4 * HOUR + 15 * MINUTE);
+  w.onDispatch = (inputs) => Response.json({ workflow_run_id: w.start(inputs.run_id).id });
+  w.release.limma = sha("e");
+  await w.pass(8 * HOUR);
+  assert.deepEqual(w.attempts().map((a) => a.state), ["review", "queued"]);
+  assert.match(w.core.snapshot().queue[0]!.waits_for, /a person to review/);
+  // A new release: the same package, stream and commit on another branch.
+  await w.core.setVersions({ release: "3.25", devel: "3.26" });
+  const answer = w.answer.bind(w);
+  w.answer = (url, init) => {
+    if (!url.includes("/packages/limma/")) return answer(url, init);
+    return new Response(`${pkt("# service=git-upload-pack\n")}0000${pkt(`${sha("d")} refs/heads/RELEASE_3_25\0agent=git\n`)}0000`, { headers: { "content-type": "application/x-git-upload-pack-advertisement" } });
+  };
+  await w.core.buildNow("limma", "release");
+  await w.pass(MINUTE);
+  assert.deepEqual(w.dispatches.map((d) => [d.inputs.ref[0], d.inputs.branch]), [["d", "RELEASE_3_24"], ["d", "RELEASE_3_25"]]);
 });
 
 test("an unclear dispatch while GitHub cannot be asked also ends in review", async () => {
@@ -614,7 +676,7 @@ test("review: a run that shows up late is followed, whether by webhook or by sea
   }
 });
 
-test("review: a person adopts the run, sends the build again, or closes it", async () => {
+test("review: a person adopts the run or closes the build; closed is final", async () => {
   const adopt = await inReview();
   const other = adopt.w.start("limma-dddddddd-00000000");
   const run = { ...adopt.w.start(adopt.id), created_at: "2020-01-01T00:00:00Z" };
@@ -622,18 +684,22 @@ test("review: a person adopts the run, sends the build again, or closes it", asy
   await assert.rejects(adopt.w.core.resolveReview(adopt.id, "adopt", other.id), /is not the build-package.yml run/);
   assert.equal((await adopt.w.core.resolveReview(adopt.id, "adopt", run.id)).state, "running");
 
-  const resend = await inReview();
-  const { queued } = await resend.w.core.resolveReview(resend.id, "resend", undefined);
-  await resend.w.pass(MINUTE);
-  assert.deepEqual(resend.w.attempts().map((a) => [a.state, a.reason]), [["finished", "commit"], ["running", "manual"]]);
-  assert.equal(resend.w.dispatches[1].inputs.run_id, queued);
-
-  const close = await inReview();
-  await close.w.core.resolveReview(close.id, "close", undefined);
-  await close.w.pass(9 * HOUR);
-  assert.deepEqual([close.w.attempts().length, close.w.dispatches.length], [1, 1]);
-  await assert.rejects(close.w.core.resolveReview(close.id, "resend", undefined), /not waiting for review/);
-  assert.throws(() => close.w.core.resolveReview(close.id, "again", undefined), /adopt/);
+  const { w, id } = await inReview();
+  assert.throws(() => w.core.resolveReview(id, "resend", undefined), /"adopt".*"close"/);
+  await w.core.resolveReview(id, "close", undefined);
+  assert.equal(w.core.snapshot().recent[0]!.verdict, "closed");
+  await assert.rejects(w.core.resolveReview(id, "close", undefined), /not waiting for review/);
+  w.core.onRun(w.start(id)); // it had started after all
+  for (const c of ["e", "d"]) {
+    w.devel.limma = sha(c);
+    await w.pass(5 * HOUR);
+    for (const r of w.runs) if (r.status !== "completed") w.finish(r, "success");
+  }
+  assert.deepEqual([w.attempts()[0].state, w.attempts()[0].run_id, w.attempts()[0].verdict], ["finished", null, "closed"]);
+  assert.deepEqual(sent(w), ["limma d", "limma e"]);
+  await w.core.buildNow("limma", "devel");
+  await w.pass(MINUTE);
+  assert.deepEqual(sent(w), ["limma d", "limma e", "limma d"]);
 });
 
 test("the search for a run goes past the first page and is limited to runs since the dispatch", async () => {
@@ -687,7 +753,7 @@ test("a commit queued before a dry run is dropped when the dry run sees a newer 
   assert.deepEqual([w.attempts()[0].state, w.dispatches.length], ["superseded", 0]);
 });
 
-test("a release roll drops what is queued for the old branch, and its retries", async () => {
+test("a release roll drops what is queued for the old branch", async () => {
   const w = await live();
   w.release.limma = sha("d");
   w.release.edgeR = sha("1");
@@ -705,7 +771,7 @@ test("a release roll drops what is queued for the old branch, and its retries", 
   assert.equal(w.db.prepare("SELECT count(*) AS n FROM heads WHERE branch = 'RELEASE_3_24'").get()!.n, 0);
 });
 
-test("just before the request, a queued build is checked against branch, head, epoch and build list", async () => {
+test("just before the request, a queued build is checked against branch, epoch, build list and the stored head", async () => {
   const breaks: Record<string, string> = {
     "the branch is now at": `UPDATE heads SET sha = '${sha("9")}' WHERE package = 'limma'`,
     "the epoch is now 7": `INSERT OR REPLACE INTO kv SELECT 'settings', json_set(value, '$.epoch.devel', 7) FROM kv WHERE key = 'settings'`,
@@ -723,6 +789,87 @@ test("just before the request, a queued build is checked against branch, head, e
     assert.deepEqual([w.attempts()[0].state, w.dispatches.length], ["superseded", 0], why);
     assert.ok(w.decisions("superseded")[0]!.detail.startsWith(why), w.decisions("superseded")[0]!.detail);
   }
+});
+
+/** limma d is queued and about to be sent; git has not been asked about it since it was found. */
+async function aboutToSend() {
+  const w = await live();
+  w.core.setSettings({ paused: true });
+  w.devel.limma = sha("d");
+  await w.pass(4 * HOUR);
+  w.core.setSettings({ paused: false });
+  return w;
+}
+
+test("git is asked for the head just before the request: a newer commit goes instead", async () => {
+  const w = await aboutToSend();
+  w.devel.limma = sha("e"); // no feed or sweep has seen it
+  await w.core.tick();
+  assert.deepEqual(sent(w), ["limma e"]);
+  assert.deepEqual(w.attempts().map((a) => a.state), ["superseded", "running"]);
+  assert.equal(w.core.snapshot().commits[0]!.first_signal, "dispatch");
+  assert.ok(w.core.dryRunReport().commits.every((r) => r.commits === 1), "it does not count for the feed or the sweep");
+});
+
+test("nothing is sent while git does not show the branch, and the others do not wait for it", async () => {
+  for (const [name, broken] of Object.entries({
+    absent: (w: World) => { delete w.devel.limma; w.release.limma = sha("c"); },
+    error: (w: World) => { w.gitBroken = (pkg) => pkg === "limma"; },
+  })) {
+    const w = await aboutToSend();
+    broken(w);
+    const before = w.gitRequests;
+    await w.pass(MINUTE);
+    assert.deepEqual([w.attempts()[0].state, w.dispatches.length, w.gitRequests - before], ["queued", 0, 1], name);
+    assert.equal(w.core.snapshot().queue[0]!.waits_for, "git to show its branch");
+    await w.core.buildNow("edgeR", "devel");
+    await w.pass(MINUTE);
+    assert.deepEqual(sent(w), ["edgeR b"], name);
+    w.devel.limma = sha("d");
+    w.gitBroken = () => false;
+    await w.pass(5 * MINUTE);
+    assert.deepEqual(sent(w), ["edgeR b", "limma d"], name);
+  }
+});
+
+test("what changes while git is asked still counts: mode, pause, slots", async () => {
+  for (const change of [{ mode: "dry-run" }, { paused: true }, { max_active: 0 }]) {
+    const w = await aboutToSend();
+    w.meanwhile = (url) => { if (url.includes("/packages/limma/")) w.core.setSettings(change); };
+    await w.core.tick();
+    assert.deepEqual([w.attempts()[0].state, w.dispatches.length], ["queued", 0], JSON.stringify(change));
+  }
+  // A person re-runs an earlier build on GitHub at that moment, which takes the only slot.
+  const w = await live();
+  w.core.setSettings({ max_active: 1 });
+  await w.core.buildNow("edgeR", "devel");
+  await w.pass(MINUTE);
+  w.finish(w.runs[0]!, "success");
+  await w.pass(5 * MINUTE);
+  await w.core.buildNow("limma", "devel");
+  w.meanwhile = (url) => { if (url.includes("/packages/limma/")) w.core.onRun({ ...w.runs[0]!, run_attempt: 2, status: "queued" }); };
+  await w.core.tick();
+  assert.deepEqual(sent(w), ["edgeR b"]);
+});
+
+test("a branch that moves at every look is asked about once a tick, and what git answered is sent", async () => {
+  const w = await aboutToSend();
+  let asked = 0;
+  w.devel.limma = sha("e");
+  w.meanwhile = (url) => { if (url.includes("/packages/limma/")) w.devel.limma = sha(++asked % 2 ? "d" : "e"); };
+  await w.core.tick();
+  assert.deepEqual([asked, sent(w)], [1, ["limma e"]]);
+});
+
+test("a deploy that takes a package off the build list drops what is queued for it, also while paused", async () => {
+  const w = await aboutToSend();
+  w.core.setSettings({ paused: true });
+  w.redeploy(["edgeR"]);
+  assert.equal(w.attempts()[0].state, "superseded");
+  w.redeploy(["edgeR", "limma"]); // back again
+  w.core.setSettings({ paused: false });
+  await w.pass(5 * HOUR);
+  assert.equal(w.dispatches.length, 0);
 });
 
 test("a manual request moves the queued automatic build to the front and replaces nothing", async () => {
@@ -760,8 +907,8 @@ test("more than 20 packages on the build list: nothing is dispatched, and the pa
   grown.devel.limma = sha("d");
   await grown.pass(4 * HOUR);
   grown.core.setSettings({ paused: false });
-  const after = new SchedulerCore({ ...(grown.core as any).deps, buildList: [...list, "limma"] }); // a deploy, in live mode
-  await after.tick();
+  grown.redeploy([...list, "limma"]); // in live mode
+  await grown.core.tick();
   assert.equal(grown.dispatches.length, 0);
 });
 
@@ -784,18 +931,114 @@ test("a lost job reported first does not hide a package failure whose event is m
   assert.deepEqual([w.attempts()[0].verdict, w.dispatches.length], ["failed", 1]);
 });
 
-test("no verdict and no retry while GitHub cannot list all jobs; after a day it is given up without a retry", async () => {
+test("no verdict until GitHub lists every job once; the slot is free and the receipt is looked for meanwhile", async () => {
+  const w = await live();
+  w.core.setSettings({ max_active: 1 });
+  w.devel.limma = sha("d");
+  await w.pass(4 * HOUR);
+  const run = w.runs[0]!;
+  Object.assign(run, { status: "completed", conclusion: "failure", updated_at: new Date(w.now).toISOString() }); // and no webhook says so
+  const page = Array.from({ length: 100 }, (_, i) => ({ id: i, run_id: run.id, run_attempt: 1, name: "build / source", status: "completed", conclusion: "success", started_at: null, completed_at: null }));
+  let list = () => new Response("", { status: 500 });
+  const answer = w.answer.bind(w);
+  w.answer = (url, init) => (url.includes("/jobs") ? list() : answer(url, init));
+  await w.core.buildNow("edgeR", "devel");
+  await w.pass(15 * MINUTE);
+  assert.deepEqual([w.attempts()[0].state, w.attempts()[0].verdict], ["finished", null]);
+  assert.deepEqual(sent(w), ["limma d", "edgeR b"], "the slot was given to the next");
+  list = () => Response.json({ total_count: 101, jobs: page }); // the same page over and over
+  w.receipts["1000-1"] = "stored";
+  await w.pass(3 * HOUR);
+  assert.deepEqual([w.attempts()[0].verdict, w.attempts()[0].delivery], [null, "delivered"]);
+  list = () => Response.json({ total_count: 100, jobs: page });
+  await w.pass(11 * MINUTE);
+  assert.deepEqual([w.attempts()[0].verdict, w.attempts()[0].next_check], ["failed", null]);
+});
+
+test("after a day without its jobs a run's result is unknown, and its receipt is still looked for", async () => {
   const w = await live();
   w.devel.limma = sha("d");
   await w.pass(4 * HOUR);
   w.finish(w.runs[0]!, "failure", lostRunner);
   const answer = w.answer.bind(w);
   w.answer = (url, init) => (url.includes("/jobs") ? Response.json({ total_count: 12, jobs: [] }) : answer(url, init));
-  await w.pass(3 * HOUR);
-  assert.deepEqual([w.attempts()[0].verdict, w.dispatches.length], [null, 1]);
-  await w.pass(26 * HOUR);
-  assert.deepEqual([w.attempts()[0].verdict, w.dispatches.length], ["failed", 1]);
-  assert.match(w.attempts()[0].detail, /not judged/);
+  await w.pass(23 * HOUR);
+  assert.equal(w.attempts()[0].verdict, null);
+  await w.pass(2 * HOUR);
+  assert.deepEqual([w.attempts()[0].verdict, w.attempts()[0].delivery, w.dispatches.length], ["unknown", "undelivered", 1]);
+  assert.match(w.decisions("finished")[0]!.detail, /^unknown: .*incomplete/);
+  w.receipts["1000-1"] = "stored";
+  await w.pass(2 * HOUR);
+  assert.deepEqual([w.attempts()[0].verdict, w.attempts()[0].delivery], ["unknown", "delivered"]);
+});
+
+test("a slow GitHub is given up on within the tick, and builds are sent all the same", async () => {
+  const list = Array.from({ length: 10 }, (_, i) => `p${i}`);
+  const w = await live({ buildList: [...list, "limma"] });
+  w.core.setSettings({ max_active: 11 });
+  for (const p of list) {
+    w.devel[p] = sha("1");
+    await w.core.buildNow(p, "devel");
+  }
+  await w.pass(MINUTE);
+  assert.equal(w.dispatches.length, 10);
+  await w.pass(9 * MINUTE);
+  await w.core.buildNow("limma", "devel");
+  w.now += 2 * MINUTE; // all are due for a question
+  let asked = 0;
+  w.githubDown = true;
+  const answer = w.answer.bind(w);
+  w.answer = (url, init) => {
+    if (/\/runs\/\d+$/.test(url)) {
+      asked++;
+      w.now += 20_000; // until it times out
+    }
+    return answer(url, init);
+  };
+  await w.core.tick();
+  assert.equal(asked, 3);
+  assert.equal(sent(w).at(-1), "limma a");
+});
+
+test("GitHub's Retry-After and rate-limit headers stop all requests to it until then", async () => {
+  for (const [limit, wait] of [
+    [() => new Response("{}", { status: 403, headers: { "retry-after": "1800" } }), 30],
+    [(w: World) => Response.json({ workflow_runs: [] }, { headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(w.now / 1000 + 45 * 60) } }), 45],
+  ] as [(w: World) => Response, number][]) {
+    const w = await live();
+    w.devel.limma = sha("d");
+    await w.pass(4 * HOUR);
+    const answer = w.answer.bind(w);
+    const asked: number[] = [];
+    w.answer = (url, init) => {
+      if (!url.startsWith("https://api.github.com")) return answer(url, init);
+      asked.push(w.now);
+      return asked.length === 1 ? limit(w) : answer(url, init);
+    };
+    for (let i = 0; !asked.length && i < 30; i++) await w.pass(MINUTE);
+    await w.core.buildNow("edgeR", "devel");
+    await w.pass(2 * HOUR);
+    assert.match(w.decisions("queued")[0]!.package, /edgeR/);
+    assert.ok(asked[1]! - asked[0]! >= wait * MINUTE && asked[1]! - asked[0]! < (wait + 2) * MINUTE, `${(asked[1]! - asked[0]!) / MINUTE} minutes`);
+    assert.deepEqual(sent(w), ["limma d", "edgeR b"]);
+  }
+});
+
+test("a run that is re-run on GitHub updates its build and touches nothing else", async () => {
+  const w = await live();
+  w.devel.limma = sha("d");
+  await w.pass(4 * HOUR);
+  const run = w.runs[0]!;
+  w.finish(run, "failure", lostRunner);
+  await w.pass(5 * MINUTE);
+  w.core.setSettings({ paused: true });
+  w.devel.limma = sha("e");
+  await w.pass(4 * HOUR);
+  const queued = w.attempts()[1];
+  w.finish(Object.assign(run, { run_attempt: 2 }), "success"); // only its end is reported
+  await w.pass(5 * MINUTE);
+  assert.deepEqual([w.attempts()[0].run_attempt, w.attempts()[0].verdict], [2, "passed"]);
+  assert.deepEqual([w.attempts()[1], w.attempts().length], [queued, 2]);
 });
 
 test("a re-run is judged by its own attempt", async () => {
@@ -809,7 +1052,7 @@ test("a re-run is judged by its own attempt", async () => {
   w.finish(run, "failure", [{ name: "build / linux-devel-x86_64", conclusion: "failure", steps: [] }]);
   await w.pass(5 * MINUTE);
   assert.equal(w.attempts()[0].verdict, "infrastructure");
-  assert.equal(w.dispatches.length, 2);
+  assert.equal(w.dispatches.length, 1);
 });
 
 test("a run whose only failure is BiocCheck has passed (real jobs of run 50939841189)", async () => {
@@ -842,7 +1085,7 @@ test("a dashboard that cannot be drawn does not stop the scheduler", async () =>
   assert.equal(w.core.snapshot().status.last_sweep!.checked, 1002);
 });
 
-test("history is bounded by age and count; the keys that prevent repeated builds stay", async () => {
+test("history is bounded by age and count; the keys that prevent repeated builds stay, whatever their branch and epoch", async () => {
   const w = await live();
   w.devel.limma = sha("d");
   await w.pass(4 * HOUR);
@@ -856,6 +1099,7 @@ test("history is bounded by age and count; the keys that prevent repeated builds
   const decision = w.db.prepare("INSERT INTO decisions (at, kind) VALUES (?, 'old')");
   for (let i = 0; i < KEEP_ROWS.decisions + 10; i++) decision.run(w.now + i);
   w.db.prepare("INSERT INTO commits (package, stream, branch, sha, first_signal, first_at, is_head) VALUES ('x', 'devel', 'devel', 'x', 'feed', ?, 1)").run(w.now - 366 * 24 * HOUR);
+  w.db.exec("INSERT INTO build_keys VALUES ('limma', 'RELEASE_3_20', 'x', 1, 'auto', 0), ('limma', 'devel', 'x', 0, 'auto', 0)");
   w.db.exec("COMMIT");
   await w.pass(24 * HOUR);
   const count = (from: string) => w.db.prepare(`SELECT count(*) AS n FROM ${from}`).get()!.n as number;
@@ -865,10 +1109,45 @@ test("history is bounded by age and count; the keys that prevent repeated builds
   assert.equal(count("commits WHERE package = 'x'"), 0);
   assert.equal(count("attempts WHERE package = 'limma'"), 0, "its row is gone");
   assert.equal(count(`build_keys WHERE sha = '${sha("d")}'`), 1);
+  assert.equal(count("build_keys WHERE sha = 'x'"), 2);
   for (const c of ["e", "d"]) {
     w.devel.limma = sha(c);
     await w.pass(5 * HOUR);
     for (const run of w.runs) if (run.status !== "completed") w.finish(run, "success");
   }
   assert.deepEqual(w.dispatches.map((d) => d.inputs.ref), [sha("d"), sha("e")]);
+});
+
+// ---- Coming from an earlier version ----
+
+/** A database made by the code of commit b7e297b (its own tests' World, after a dry run and a live phase), and its feed report. */
+const old = JSON.parse(readFileSync(new URL("fixtures/database-b7e297b.json", import.meta.url), "utf8")) as { now: number; report: any; statements: string[] };
+
+test("a database of the first version goes on with its data, and no build is lost or repeated", async () => {
+  const list = ["limma", "edgeR", "DESeq2", "Biobase", "S4Vectors", "IRanges"];
+  const w = new World({ statements: old.statements, now: old.now, buildList: list });
+  const table = (name: string, db = w.db) => db.prepare(`SELECT * FROM ${name}`).all();
+  const before = new DatabaseSync(":memory:");
+  for (const statement of old.statements) before.exec(statement);
+  for (const name of ["heads", "commits", "packages", "jobs"]) assert.deepEqual(table(name), table(name, before), name);
+  assert.deepEqual(JSON.parse(JSON.stringify(w.core.dryRunReport())), old.report);
+  const of = (pkg: string) => w.attempts().filter((a) => a.package === pkg).map((a) => [a.sha[0], a.reason, a.state]);
+  assert.deepEqual(of("IRanges"), [["6", "commit", "finished"], ["6", "retry", "superseded"]]);
+  assert.deepEqual(w.core.snapshot().queue.map((q) => q.package), ["limma", "edgeR"]);
+
+  const rows = () => [table("attempts"), table("build_keys"), table("kv")];
+  const once = rows();
+  w.redeploy(list);
+  assert.deepEqual(rows(), once, "a second start changes nothing");
+
+  // The world as it was: the running build ends, and the queue goes out, each once.
+  Object.assign(w.devel, { limma: sha("7"), edgeR: sha("9"), DESeq2: sha("3"), Biobase: sha("4"), S4Vectors: sha("5"), IRanges: sha("6") });
+  const running = w.start(w.attempts().find((a) => a.package === "S4Vectors").id);
+  running.id = 1001;
+  w.finish(running, "success");
+  w.core.setSettings({ paused: false });
+  await w.pass(9 * HOUR);
+  assert.deepEqual(sent(w), ["limma 7", "edgeR 9"]);
+  assert.deepEqual(of("Biobase"), [["4", "commit", "review"]]);
+  assert.equal(w.core.snapshot().status.last_sweep!.unread, 0, "the sweep that was under way was finished");
 });

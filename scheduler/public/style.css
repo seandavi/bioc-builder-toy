@@ -59,7 +59,7 @@ ol, ul { list-style: none; }
 .m-running { fill: currentColor; stroke-width: 1; }
 .m-queued { stroke-width: 1.8; }
 .m-waiting, .m-none { stroke-width: 2; }
-.m-feed, .m-sweep, .m-manual { stroke-width: 1.8; }
+.m-feed, .m-sweep, .m-dispatch, .m-manual { stroke-width: 1.8; }
 
 .s-passed { --state: var(--passed); }
 .s-failed { --state: var(--failed); }
