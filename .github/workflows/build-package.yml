@@ -192,7 +192,10 @@ jobs:
     # Repository variable REGISTRY_PUSH: "required" once the registry must have the endpoint, "off"
     # to never push (a fork); unset, a registry without the endpoint is reported and that is all.
     needs: summary
-    if: ${{ !cancelled() && needs.summary.result == 'success' && vars.REGISTRY_PUSH != 'off' }}
+    # Only main pushes: the registry accepts only tokens that name the environment registry-push,
+    # which is limited to main and which no other job uses.
+    if: ${{ !cancelled() && needs.summary.result == 'success' && vars.REGISTRY_PUSH != 'off' && github.ref == 'refs/heads/main' }}
+    environment: registry-push
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -97,6 +97,8 @@ longer matches the record, fails the job with the reason.
 - To push again, re-run the `summary` job, not `push`: a token can push only its own attempt, and
   `summary` writes the new attempt's record.
 - The registry accepts builds from this workflow on `main` only.
+- Only runs of `main` push. The job uses the environment `registry-push`, which is limited to `main`
+  and which the registry requires in the token. No other job may use it.
 - Repository variable `REGISTRY_PUSH`: unset, a registry without the endpoint is reported and the
   run still passes; `required` makes that an error (set it once the endpoint is live); `off` never
   pushes. `REGISTRY` overrides the registry's URL.
