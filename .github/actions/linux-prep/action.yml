@@ -1,9 +1,5 @@
 name: 'Prepare Linux'
 description: 'Prepare Linux'
-inputs:
-  source-artifact: # Local change
-    description: 'ID of the artifact with the source package'
-    required: true
 
 runs:
   using: "composite"
@@ -22,9 +18,4 @@ runs:
       shell: bash
       run: rm -Rf /host/usr/share/dotnet /host/usr/local/lib/android
 
-    - name: Get source package
-      # Local change: pinned, and by id: a name can be taken over by another job of the run
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      with:
-        artifact-ids: ${{inputs.source-artifact}}
-        path: .
+    # Local change: the source package is not downloaded here but by get-source

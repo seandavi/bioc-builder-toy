@@ -8,6 +8,7 @@ import os
 import socket
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -32,16 +33,30 @@ class Registry(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def drip(self):
+        """An answer that never ends but always moves, which no socket timeout stops."""
+        self.send_response(200)
+        self.send_header("content-length", "1000000")
+        self.end_headers()
+        with contextlib.suppress(OSError):
+            while True:
+                self.wfile.write(b" ")
+                time.sleep(0.01)
+
     def do_GET(self):  # the token service: a new token every time
         s = self.server
         assert self.path == "/token?v=1&audience=https%3A%2F%2Fregistry.bioconductor.org", self.path
         assert self.headers["authorization"] == "Bearer request-token"
         s.tokens += 1
+        if s.slow == "token":
+            return self.drip()
         self.answer(200, {"value": f"oidc-{s.tokens}"})
 
     def handle_call(self):
         s = self.server
         s.calls.append((self.command, self.path, self.headers["authorization"]))
+        if s.slow == "registry":
+            return self.drip()
         if s.faults and s.faults[0][0] == self.command:
             _, status, error = s.faults.pop(0)
             if status == "drop":
@@ -77,11 +92,11 @@ OK = {"builder": {"run_id": 7, "run_attempt": 1}, "tarball": file("demo_1.0.tar.
 FAILED_BUILD = {**OK, "tarball": None, "binaries": []}
 
 
-def run(rec=OK, faults=(), env={}, spoil=False, prepare=lambda files: None, id="7-1", padding=()):
-    """Runs push.py's main. Returns (exit status, step status, receipt or None, server, printed)."""
+def run(rec=OK, faults=(), env={}, spoil=False, prepare=lambda files: None, id="7-1", padding=(), slow=None):
+    """Runs push.py's main. Returns (exit status, receipt or None, server, printed)."""
     server = ThreadingHTTPServer(("127.0.0.1", 0), Registry)
     server.faults, server.calls, server.files, server.tokens = list(faults), [], {}, 0
-    server.id, server.padding = id, padding
+    server.id, server.padding, server.slow, server.daemon_threads = id, padding, slow, True
     threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as tmp:
@@ -93,60 +108,52 @@ def run(rec=OK, faults=(), env={}, spoil=False, prepare=lambda files: None, id="
         prepare(tmp)
         os.environ.update({"REGISTRY": base, "ACTIONS_ID_TOKEN_REQUEST_URL": f"{base}/token?v=1",
                            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-token", "GITHUB_RUN_ATTEMPT": "1",
-                           "GITHUB_OUTPUT": str(tmp / "output"), "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
-                           "PUSH_REQUIRED": "", **env})
+                           "GITHUB_STEP_SUMMARY": str(tmp / "summary"), **env})
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = push.main(tmp / "record.json", tmp, tmp / "receipt.json")
         receipt = tmp / "receipt.json"
-        status = (tmp / "output").read_text().strip().removeprefix("status=")
         assert (tmp / "summary").read_text().startswith("### Registry")
         assert "oidc-" not in out.getvalue(), "tokens are never printed"
         server.shutdown()
         server.server_close()
-        return code, status, json.loads(receipt.read_text()) if receipt.exists() else None, server, out.getvalue()
+        assert receipt.exists() == (code == 0), "no receipt, no success"
+        return code, json.loads(receipt.read_text()) if receipt.exists() else None, server, out.getvalue()
 
 
 methods = lambda s: [c[0] for c in s.calls]
 
 # a build with two files: record, both files, record again for the receipt; a fresh token each time
-code, status, receipt, s, _ = run()
-assert (code, status, receipt["id"], receipt["status"]) == (0, "stored", "7-1", "stored")
+code, receipt, s, _ = run()
+assert (code, receipt["id"], receipt["status"]) == (0, "7-1", "stored")
 assert methods(s) == ["POST", "PUT", "PUT", "POST"] and s.files == {sha(SOURCE): SOURCE, sha(BINARY): BINARY}
 assert len({c[2] for c in s.calls}) == 4 and all(c[2].startswith("Bearer oidc-") for c in s.calls)
 
 # a failed build: the record alone
-code, status, receipt, s, _ = run(FAILED_BUILD)
-assert (code, status, methods(s)) == (0, "stored", ["POST"]) and receipt["missing"] == []
+code, receipt, s, _ = run(FAILED_BUILD)
+assert (code, methods(s)) == (0, ["POST"]) and receipt["missing"] == []
 
 # transient trouble is retried: 5xx, a dropped connection, an expired token, rate limiting
-code, status, _, s, out = run(faults=[("POST", 503, "busy"), ("POST", 401, "expired"), ("PUT", "drop", ""), ("PUT", 429, "slow down")])
-assert (code, status) == (0, "stored") and methods(s) == ["POST"] * 3 + ["PUT"] * 4 + ["POST"], out
-code, status, receipt, s, out = run(faults=[("POST", 500, "down")] * push.TRIES)
-assert (code, status, receipt, len(s.calls)) == (1, "failed", None, push.TRIES) and "HTTP 500: down" in out
+code, _, s, out = run(faults=[("POST", 503, "busy"), ("POST", 401, "expired"), ("PUT", "drop", ""), ("PUT", 429, "slow down")])
+assert code == 0 and methods(s) == ["POST"] * 3 + ["PUT"] * 4 + ["POST"], out
+code, receipt, s, out = run(faults=[("POST", 500, "down")] * push.TRIES)
+assert (code, receipt, len(s.calls)) == (1, None, push.TRIES) and "HTTP 500: down" in out
 
 # the registry's refusals are final, and its reason is shown
-for fault in (("POST", 403, "not an allowlisted branch"), ("POST", 409, "another record"), ("POST", 422, "bad record"),
+for fault in (("POST", 403, "not an allowlisted branch"), ("POST", 404, "Not Found"), ("POST", 409, "another record"), ("POST", 422, "bad record"),
               ("POST", 413, "too large"), ("PUT", 422, "wrong bytes"), ("PUT", 404, "no such build")):
-    code, status, receipt, s, out = run(faults=[fault])
-    assert (code, status, receipt) == (1, "failed", None) and f"HTTP {fault[1]}: {fault[2]}" in out, (fault, out)
+    code, receipt, s, out = run(faults=[fault])
+    assert (code, receipt) == (1, None) and f"HTTP {fault[1]}: {fault[2]}" in out, (fault, out)
     assert methods(s) == (["POST"] if fault[0] == "POST" else ["POST", "PUT"]), fault
-code, status, _, s, out = run(faults=[("PUT", "early", "over 100 MB")])
-assert (code, status) == (1, "failed") and "::error::" in out
-
-# no endpoint yet: reported, and an error only when the push is required
-code, status, receipt, s, out = run(faults=[("POST", 404, "Not Found")])
-assert (code, status, receipt, methods(s)) == (0, "no-endpoint", None, ["POST"])
-assert "registry has no push endpoint" in out and "::error::" not in out
-code, status, _, _, out = run(faults=[("POST", 404, "Not Found")], env={"PUSH_REQUIRED": "true"})
-assert (code, status) == (1, "no-endpoint") and "::error::" in out
+code, _, s, out = run(faults=[("PUT", "early", "over 100 MB")])
+assert code == 1 and "::error::" in out
 
 # nothing is sent when a file is not the one recorded, is missing or is outside its artifact, or
 # when the record is of an earlier attempt
-code, status, _, s, out = run(spoil=True)
-assert (code, status, s.calls) == (1, "failed", []) and "sha256 differs" in out
+code, _, s, out = run(spoil=True)
+assert (code, s.calls) == (1, []) and "sha256 differs" in out
 for bad in ({"file": "gone.zip"}, {"file": "../record.json"}, {"artifact": "..", "file": "x"}):
-    code, _, _, s, out = run({**OK, "binaries": [{**OK["binaries"][0], **bad}]})
+    code, _, s, out = run({**OK, "binaries": [{**OK["binaries"][0], **bad}]})
     assert code == 1 and s.calls == [] and "no file" in out, bad
 def link(whole_directory):
     def prepare(files):
@@ -155,24 +162,33 @@ def link(whole_directory):
         path.symlink_to(files / "elsewhere")
     return prepare
 for whole_directory in (False, True):  # the right bytes, but through a link
-    code, _, _, s, out = run(prepare=link(whole_directory))
+    code, _, s, out = run(prepare=link(whole_directory))
     assert code == 1 and s.calls == [] and "no file" in out
-code, _, _, s, out = run(env={"GITHUB_RUN_ATTEMPT": "2"})
+code, _, s, out = run(env={"GITHUB_RUN_ATTEMPT": "2"})
 assert code == 1 and s.calls == [] and "re-run the summary job" in out
 
 # an answer about another build, or without end, is no receipt; nor is one that never comes
-code, status, receipt, _, out = run(FAILED_BUILD, id="7-2")
-assert (code, status, receipt) == (1, "failed", None) and "answered for build '7-2', not 7-1" in out
-code, status, receipt, _, out = run(FAILED_BUILD, padding=["x" * push.MAX_ANSWER])
-assert (code, status, receipt) == (1, "failed", None) and "an answer over" in out
-push.DEADLINE = 0.002
-code, status, _, _, out = run(faults=[("POST", 503, "busy")] * push.TRIES)
-assert (code, status) == (1, "failed") and "not stored within" in out
+code, receipt, _, out = run(FAILED_BUILD, id="7-2")
+assert (code, receipt) == (1, None) and "answered for build '7-2', not 7-1" in out
+code, receipt, _, out = run(FAILED_BUILD, padding=["x" * push.MAX_ANSWER])
+assert (code, receipt) == (1, None) and "an answer over" in out
+
+# one deadline for everything: the token, a transfer that keeps moving, and the wait between tries
+push.DEADLINE = 0.3
+for slow in ("token", "registry"):
+    started = time.monotonic()
+    code, _, s, out = run(slow=slow)
+    assert code == 1 and "not stored within 0.3 seconds" in out and time.monotonic() - started < 5, out
+    assert len(s.calls) == (slow == "registry"), "and it is not tried again"
+push.DELAY = 60
+code, _, _, out = run(faults=[("POST", 503, "busy")])
+assert code == 1 and "not stored within" in out
+push.DELAY = 0.001
 
 # a token goes over https only, and the registry's words cannot start a workflow command
-code, status, _, s, out = run(env={"REGISTRY": "http://registry.example"})
-assert (code, status, s.calls) == (1, "failed", []) and "is not https" in out
+code, _, s, out = run(env={"REGISTRY": "http://registry.example"})
+assert (code, s.calls) == (1, []) and "is not https" in out
 push.DEADLINE = 60
-code, _, _, _, out = run(faults=[("POST", 422, "bad\n::add-mask::x")])
+code, _, _, out = run(faults=[("POST", 422, "bad\n::add-mask::x")])
 assert code == 1 and "\n::add-mask" not in out and "bad ::add-mask::x" in out
 print("ok")

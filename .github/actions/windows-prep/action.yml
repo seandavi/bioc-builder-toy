@@ -1,9 +1,6 @@
 name: 'Prepare Windows'
 description: 'Prepare Windows'
 inputs:
-  source-artifact: # Local change
-    description: 'ID of the artifact with the source package'
-    required: true
   java:
     description: 'Package depends on rJava'
     required: false
@@ -33,13 +30,19 @@ runs:
     # Local change: no actions/cache step for Rtools. It saved Rtools after package code had run, for
     # later builds to use.
 
+    # Local change, here and for JAGS and Pandoc: the download is checked, in a step of its own for bash
+    - name: Download Rtools for ARM64
+      run: |
+        [ -d "$RTOOLS45_AARCH64_HOME" ] || "$GITHUB_ACTION_PATH/../download.sh" https://github.com/r-windows/rtools-chocolatey/releases/download/6768/rtools45-aarch64-6768-6492.exe 34a797766b3a76d07ee3b3bcb2d50b7f3fd1d4f8fac1b25e6e11bfd183a9cca7 rtools45.exe
+      shell: bash
+      if: runner.arch == 'arm64'
+
     - name: Install Rtools on ARM64
       run: |
         $rtools = $env:RTOOLS45_AARCH64_HOME
         if (Test-Path -path $rtools) {
           Write-Output "Found cached $rtools"
         } else {
-          curl -o rtools45.exe -L https://github.com/r-windows/rtools-chocolatey/releases/download/6768/rtools45-aarch64-6768-6492.exe
           Start-Process "rtools45.exe" -argumentlist "/VERYSILENT /SUPPRESSMSGBOXES /DIR=$rtools" -wait
           Remove-Item rtools45.exe
           if (-not (Test-Path -path $rtools)) {
@@ -76,12 +79,8 @@ runs:
         else
           echo "JAVA_HOME=$JAVA_HOME_21_X64" >> $GITHUB_ENV
         fi
-        
-        # Sources: https://github.com/r-universe-org/patches
-        # Format: https://www.r-project.org/nosvn/winutf8/ucrt3/patches_aarch64/
-        if [ "$UNIVERSE_NAME" = "cran" ] || [ "$UNIVERSE_NAME" = "bioc" ] || [ "$UNIVERSE_NAME" = "bioc-release" ] || [ "$UNIVERSE_NAME" = "r-multiverse" ] || [ "$UNIVERSE_NAME" = "r-multiverse-staging" ]; then
-          echo "_R_INSTALL_TIME_PATCHES_=http://contributor.r-project.org/windows-arm64/patches" >> $GITHUB_ENV
-        fi
+        # Local change: _R_INSTALL_TIME_PATCHES_ is not set. It has R patch the sources it installs with
+        # whatever a plain http URL serves at that moment.
 
     - name: "Shim Rust / Cargo on WINARM"
       run: |
@@ -93,22 +92,26 @@ runs:
       shell: bash
       if: inputs.cargo && runner.arch == 'arm64'
 
+    - name: "Download JAGS if needed"
+      run: |
+        if [ "${{runner.arch}}" = "ARM64" ]; then
+          "$GITHUB_ACTION_PATH/../download.sh" https://github.com/r-universe-org/actions/releases/download/JAGS-5/JAGS-5.0.2-aarch64.exe 4f4dc4a4c315c36ec523e5aa998b0c36296b81f97b7b1925c91f1021c81dd558 "$RUNNER_TEMP/JAGS.exe"
+        else
+          "$GITHUB_ACTION_PATH/../download.sh" https://github.com/r-universe-org/actions/releases/download/JAGS-5/JAGS-5.0.2-x86_64.exe 59b66ca223c239cdeb24368b5f0f0668f4515f066fbc67ceaf863bad211ad534 "$RUNNER_TEMP/JAGS.exe"
+        fi
+      shell: bash
+      if: inputs.jags
+
     - name: "Install JAGS if needed"
       run: |
-        if ("${{runner.arch}}" -eq "ARM64") {
-            $url = "https://github.com/r-universe-org/actions/releases/download/JAGS-5/JAGS-5.0.2-aarch64.exe"
-        } else {
-            $url = "https://github.com/r-universe-org/actions/releases/download/JAGS-5/JAGS-5.0.2-x86_64.exe"
-        }
         $jags = Join-Path $env:RUNNER_TEMP 'JAGS.exe'
-        curl.exe -sSL -o $jags $url
         Start-Process $jags -ArgumentList '/S','/AllUsers' -Wait
       shell: pwsh
       if: inputs.jags
 
     - name: "Install Pandoc"
       run: |
-        curl -sSLo pandoc.zip -sSL https://github.com/jgm/pandoc/releases/download/3.9/pandoc-3.9-windows-x86_64.zip
+        "$GITHUB_ACTION_PATH/../download.sh" https://github.com/jgm/pandoc/releases/download/3.9/pandoc-3.9-windows-x86_64.zip edccdaa95b5a33b3320187f0e291d58a232e21318a8081750bd31f847e598d18 pandoc.zip
         /c/Windows/System32/tar.exe -xf pandoc.zip
         cp -vf "pandoc-3.9/pandoc.exe" "/c/windows/"
         rm -Rf pandoc*
@@ -121,12 +124,7 @@ runs:
       if: inputs.quarto
       continue-on-error: true
 
-    - name: Get source package
-      # Local change: pinned, and by id: a name can be taken over by another job of the run
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      with:
-        artifact-ids: ${{inputs.source-artifact}}
-        path: .
+    # Local change: the source package is not downloaded here but by get-source
 
 # Adds a preinstalled (cached) python version to the path
     - name: Set python version

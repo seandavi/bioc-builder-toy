@@ -14,8 +14,11 @@ cd "$dir"
 git fetch -q --depth 1 "$url" "$commit"
 git checkout -q FETCH_HEAD
 [ "$(git rev-parse HEAD)" = "$commit" ]
-
-cd "./$subdir"
+description=${subdir:+$subdir/}DESCRIPTION
+case $(git ls-tree HEAD -- "$description") in
+  "100644 blob "* | "100755 blob "*) ;;
+  *) echo "::error::$description is not a regular file"; exit 1 ;;
+esac
 # The fields go at the end of the first record, since R reads no further, and replace whole fields of
 # those names there, continuation lines included. LC_ALL=C: not every DESCRIPTION is valid UTF-8.
 fields=$(
@@ -23,6 +26,7 @@ fields=$(
   [ -z "$branch" ] || echo "git_branch: $branch"
   git log -1 --abbrev=7 --date=short --format='git_last_commit: %h%ngit_last_commit_date: %cd'
 )
+new=$(mktemp)  # outside the package, under a name nothing has
 FIELDS=$fields LC_ALL=C awk '
   done { print; next }
   /^[[:space:]]*$/ { if (started) { print ENVIRON["FIELDS"]; print; done = 1 }; next }
@@ -30,5 +34,6 @@ FIELDS=$fields LC_ALL=C awk '
   /^[^[:space:]]/ { drop = /^git_(url|branch|last_commit|last_commit_date)[[:space:]]*:/ }
   !drop
   END { if (!done) print ENVIRON["FIELDS"] }
-' DESCRIPTION > DESCRIPTION.new
-mv DESCRIPTION.new DESCRIPTION
+' "$description" > "$new"
+cat "$new" > "$description"  # keeps the file's mode
+rm "$new"

@@ -64,10 +64,15 @@ on:
       artifact:
         description: "ID of the artifact with the source package, if R CMD build made one"
         value: ${{ jobs.source.outputs.artifact }}
+      sha256:
+        description: "sha256 of the source package in it"
+        value: ${{ jobs.source.outputs.sha256 }}
 
 # Every job here runs package code, so a job's outputs are the package's word. They only choose what
 # the other jobs here install and build, as data in `with` and `env`, never inside a script.
 # Nothing is restored from or saved to a cache, since a cache outlives the run.
+# The source job's outputs `artifact` and `sha256` are what every other job builds: its "Source" step
+# takes that one file, checked, to source-package/. The step's name says which, and record.py reads it.
 permissions:
   contents: read
 
@@ -90,6 +95,7 @@ jobs:
         shell: bash  # explicit, for pipefail: the default shell has none
     outputs:
       artifact: ${{ steps.build.outcome == 'success' && steps.artifact.outputs.artifact-id || '' }}
+      sha256: ${{ steps.build.outcome == 'success' && steps.artifact.outputs.artifact-id && steps.build.outputs.sha256 || '' }}
       sysreqs: ${{ steps.info.outputs.sysreqs }}
       jags: ${{ steps.info.outputs.jags }}
       quarto: ${{ steps.info.outputs.quarto }}
@@ -138,7 +144,8 @@ jobs:
         run: |
           Xvfb :6 -screen 0 1280x1024x24 > /tmp/X.log 2>&1 &
           R CMD build "$PKGDIR" 2>&1 | tee build.log
-          test -f "$SOURCEPKG"
+          sha256=$(sha256sum < "$SOURCEPKG")
+          echo "sha256=${sha256%% *}" >> "$GITHUB_OUTPUT"
       - name: "Store source package"
         uses: ./.builder/.github/actions/store-package
         if: ${{ !cancelled() && steps.info.outcome == 'success' }}
@@ -151,7 +158,9 @@ jobs:
           TARGET: ${{ steps.build.outcome == 'success' && 'source' || 'failure' }}
       - name: "${{'Conclude'}}: source: ${{ steps.info.outputs.rversion }}: ${{ steps.build.outcome == 'success' && 'OK' || 'ERROR' }}: ${{ steps.artifact.outputs.artifact-id }}"
         if: always()
-        run: echo "Artifact URL ${{steps.artifact.outputs.artifact-url}}"
+        env:
+          URL: ${{ steps.artifact.outputs.artifact-url }}
+        run: echo "Artifact URL $URL"
 
   linux:
     needs: [source]
@@ -170,13 +179,19 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: .builder
-          sparse-checkout: .github/actions
+          sparse-checkout: |
+            scripts
+            .github/actions
           persist-credentials: false
       - name: "Prepare Linux system"
         timeout-minutes: 10
         uses: ./.builder/.github/actions/linux-prep
+      - name: "${{'Source'}}: ${{ needs.source.outputs.artifact }}: ${{ needs.source.outputs.sha256 }}"
+        uses: ./.builder/.github/actions/get-source
         with:
-          source-artifact: ${{ needs.source.outputs.artifact }}
+          artifact: ${{ needs.source.outputs.artifact }}
+          sha256: ${{ needs.source.outputs.sha256 }}
+          sourcepkg: ${{ inputs.sourcepkg }}
       - name: "Install system packages"
         # r-universe's linux-deps reads these from a DESCRIPTION field we don't add to the package
         if: needs.source.outputs.sysreqs
@@ -190,14 +205,14 @@ jobs:
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ inputs.sourcepkg }}
+          sourcepkg: source-package/${{ inputs.sourcepkg }}
       - name: Build package "${{ inputs.package }}"
         uses: ./.builder/.github/actions/linux-build
         timeout-minutes: ${{ inputs.timeout }}
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ inputs.sourcepkg }}
+          sourcepkg: source-package/${{ inputs.sourcepkg }}
       - name: "R CMD check"
         uses: ./.builder/.github/actions/linux-check
         id: check
@@ -205,7 +220,7 @@ jobs:
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ inputs.sourcepkg }}
+          sourcepkg: source-package/${{ inputs.sourcepkg }}
       - name: "Store binaries"
         id: artifact
         uses: ./.builder/.github/actions/store-package
@@ -219,7 +234,9 @@ jobs:
           CHECKSTATUS: ${{ steps.check.outputs.checkstatus }}
           TARGET: 'linux'
       - name: "${{'Conclude'}}: linux-${{ inputs.r }}-${{ matrix.arch }}: ${{ steps.deps.outputs.rversion }}: ${{ steps.check.outputs.checkstatus || 'FAIL' }}: ${{ steps.artifact.outputs.artifact-id }}"
-        run: echo "Artifact URL ${{steps.artifact.outputs.artifact-url}}"
+        env:
+          URL: ${{ steps.artifact.outputs.artifact-url }}
+        run: echo "Artifact URL $URL"
         if: always()
 
   windows:
@@ -236,16 +253,23 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: .builder
-          sparse-checkout: .github/actions
+          sparse-checkout: |
+            scripts
+            .github/actions
           persist-credentials: false
       - name: "Prepare Windows system"
         timeout-minutes: 20
         uses: ./.builder/.github/actions/windows-prep
         with:
-          source-artifact: ${{ needs.source.outputs.artifact }}
           jags: ${{ needs.source.outputs.jags }}
           quarto: ${{ needs.source.outputs.quarto }}
           cargo: ${{ needs.source.outputs.cargo }}
+      - name: "${{'Source'}}: ${{ needs.source.outputs.artifact }}: ${{ needs.source.outputs.sha256 }}"
+        uses: ./.builder/.github/actions/get-source
+        with:
+          artifact: ${{ needs.source.outputs.artifact }}
+          sha256: ${{ needs.source.outputs.sha256 }}
+          sourcepkg: ${{ inputs.sourcepkg }}
       - name: Install R-${{ inputs.r }} for Windows
         timeout-minutes: 10
         uses: ./.builder/.github/actions/setup-r
@@ -259,14 +283,14 @@ jobs:
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ inputs.sourcepkg }}
+          sourcepkg: source-package/${{ inputs.sourcepkg }}
       - name: Build package "${{ inputs.package }}"
         uses: ./.builder/.github/actions/windows-build
         timeout-minutes: ${{ inputs.timeout }}
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ inputs.sourcepkg }}
+          sourcepkg: source-package/${{ inputs.sourcepkg }}
           ostype: ${{ inputs.ostype }}
       # ponytail: r-universe's runners have no LaTeX, so PDF vignettes/tests fail; TinyTeX
       # for every package costs ~1 min, gate it on the package's needs if that adds up.
@@ -279,7 +303,7 @@ jobs:
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ inputs.sourcepkg }}
+          sourcepkg: source-package/${{ inputs.sourcepkg }}
       - name: "Store binaries"
         id: artifact
         uses: ./.builder/.github/actions/store-package
@@ -293,7 +317,9 @@ jobs:
           CHECKSTATUS: ${{ steps.check.outputs.checkstatus }}
           TARGET: windows
       - name: "${{'Conclude'}}: windows-${{ inputs.r }}-${{ matrix.arch }}: ${{ steps.deps.outputs.rversion }}: ${{ steps.check.outputs.checkstatus || 'FAIL' }}: ${{ steps.artifact.outputs.artifact-id }}"
-        run: echo "Artifact URL ${{steps.artifact.outputs.artifact-url}}"
+        env:
+          URL: ${{ steps.artifact.outputs.artifact-url }}
+        run: echo "Artifact URL $URL"
         if: always()
 
   # Release only: neither CRAN nor r-universe has package binaries for R-devel on macOS.
@@ -311,17 +337,24 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: .builder
-          sparse-checkout: .github/actions
+          sparse-checkout: |
+            scripts
+            .github/actions
           persist-credentials: false
       - name: "Prepare macOS system"
         timeout-minutes: 20
         uses: ./.builder/.github/actions/macos-prep
         with:
-          source-artifact: ${{ needs.source.outputs.artifact }}
           version: ${{ inputs.r }}
           golang: ${{ needs.source.outputs.golang }}
           jags: ${{ needs.source.outputs.jags }}
           quarto: ${{ needs.source.outputs.quarto }}
+      - name: "${{'Source'}}: ${{ needs.source.outputs.artifact }}: ${{ needs.source.outputs.sha256 }}"
+        uses: ./.builder/.github/actions/get-source
+        with:
+          artifact: ${{ needs.source.outputs.artifact }}
+          sha256: ${{ needs.source.outputs.sha256 }}
+          sourcepkg: ${{ inputs.sourcepkg }}
       - name: Install R-${{ inputs.r }} for MacOS
         timeout-minutes: 10
         uses: ./.builder/.github/actions/setup-r
@@ -335,14 +368,14 @@ jobs:
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ inputs.sourcepkg }}
+          sourcepkg: source-package/${{ inputs.sourcepkg }}
       - name: Build package "${{ inputs.package }}"
         uses: ./.builder/.github/actions/macos-build
         timeout-minutes: ${{ inputs.timeout }}
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ inputs.sourcepkg }}
+          sourcepkg: source-package/${{ inputs.sourcepkg }}
       # ponytail: r-universe's runners have no LaTeX, so PDF vignettes/tests fail; TinyTeX
       # for every package costs ~1 min, gate it on the package's needs if that adds up.
       - name: "Install TinyTeX"
@@ -354,7 +387,7 @@ jobs:
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ inputs.sourcepkg }}
+          sourcepkg: source-package/${{ inputs.sourcepkg }}
       - name: "Store binaries"
         id: artifact
         uses: ./.builder/.github/actions/store-package
@@ -368,7 +401,9 @@ jobs:
           CHECKSTATUS: ${{ steps.check.outputs.checkstatus }}
           TARGET: macos
       - name: "${{'Conclude'}}: macos-${{ inputs.r }}-${{ matrix.arch }}: ${{ steps.deps.outputs.rversion }}: ${{ steps.check.outputs.checkstatus || 'FAIL' }}: ${{ steps.artifact.outputs.artifact-id }}"
-        run: echo "Artifact URL ${{steps.artifact.outputs.artifact-url}}"
+        env:
+          URL: ${{ steps.artifact.outputs.artifact-url }}
+        run: echo "Artifact URL $URL"
         if: always()
 
   bioconductor:
@@ -384,13 +419,19 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: .builder
-          sparse-checkout: .github/actions
+          sparse-checkout: |
+            scripts
+            .github/actions
           persist-credentials: false
       - name: "Prepare Linux system"
         timeout-minutes: 10
         uses: ./.builder/.github/actions/linux-prep
+      - name: "${{'Source'}}: ${{ needs.source.outputs.artifact }}: ${{ needs.source.outputs.sha256 }}"
+        uses: ./.builder/.github/actions/get-source
         with:
-          source-artifact: ${{ needs.source.outputs.artifact }}
+          artifact: ${{ needs.source.outputs.artifact }}
+          sha256: ${{ needs.source.outputs.sha256 }}
+          sourcepkg: ${{ inputs.sourcepkg }}
       - name: "Install system packages"
         # r-universe's linux-deps reads these from a DESCRIPTION field we don't add to the package
         if: needs.source.outputs.sysreqs
@@ -404,7 +445,7 @@ jobs:
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ inputs.sourcepkg }}
+          sourcepkg: source-package/${{ inputs.sourcepkg }}
       - name: Run BiocCheck for "${{ inputs.package }}"
         uses: ./.builder/.github/actions/bioc-check
         id: check
@@ -412,7 +453,7 @@ jobs:
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ inputs.sourcepkg }}
+          sourcepkg: source-package/${{ inputs.sourcepkg }}
       - name: Store ${{ inputs.package }}.BiocCheck
         id: artifact
         if: always()
@@ -422,5 +463,7 @@ jobs:
           overwrite: true
           path: ${{ inputs.package }}.BiocCheck
       - name: "${{'Conclude'}}: bioc-checks: ${{ steps.deps.outputs.rversion }}: ${{ steps.check.outputs.checkstatus || 'FAIL' }}: ${{ steps.artifact.outputs.artifact-id }}"
-        run: echo "Artifact URL ${{steps.artifact.outputs.artifact-url}}"
+        env:
+          URL: ${{ steps.artifact.outputs.artifact-url }}
+        run: echo "Artifact URL $URL"
         if: always()

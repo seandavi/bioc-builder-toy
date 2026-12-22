@@ -13,16 +13,15 @@ artifact; record.py made both. Protocol (seandavi/bioc-infrastructure, ADR 0021)
 Every call may be repeated safely. Each one carries a fresh GitHub OIDC token, since they expire in
 minutes. Network errors, 5xx, 401 (an expired token), 408 and 429 are retried with backoff; any
 other error is the registry's final word and fails at once with its reason. An answer that is too
-long, or about another build, is an error too, and the whole push has a deadline.
-
-PUSH_REQUIRED=true makes a registry without the endpoint (404) an error. Otherwise that is reported
-and the exit status is 0. Writes `status` (stored, no-endpoint or failed) to $GITHUB_OUTPUT.
+long, or about another build, is an error too. One deadline covers the whole push: tokens, transfers
+and retries. A push that ends without a receipt exits with status 1.
 """
 import hashlib
 import http.client
 import json
 import os
 import re
+import signal
 import sys
 import time
 from pathlib import Path
@@ -32,18 +31,12 @@ AUDIENCE = "https://registry.bioconductor.org"  # whatever $REGISTRY is
 TRIES = 6
 DELAY = 2.0  # seconds before the first retry, doubling: about a minute in all
 TIMEOUT = 300  # seconds without progress on one connection
-DEADLINE = 20 * 60  # seconds for the whole push; the job's timeout-minutes is above it
+DEADLINE = 20 * 60  # seconds for the whole push, whatever it is doing then; the job's timeout-minutes is above it
 MAX_ANSWER = 1 << 20  # bytes; a receipt names at most 64 files
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 class Failed(Exception):
-    def __init__(self, message, status=None):
-        super().__init__(message)
-        self.status = status
-
-
-class NoEndpoint(Exception):
     pass
 
 
@@ -76,17 +69,11 @@ def send(method, url, bearer, body):
             stream.close()
 
 
-def pause(seconds, until):
-    if time.monotonic() + seconds > until:
-        raise Failed(f"not stored within {DEADLINE} seconds")
-    time.sleep(seconds)
-
-
-def call(method, url, bearer, body=b"", until=float("inf")):
+def call(method, url, bearer, body=b""):
     """A request with retries, answered as parsed JSON. bearer() gives the token for each try."""
     for attempt in range(TRIES):
-        pause(DELAY * 2 ** (attempt - 1) if attempt else 0, until)
-        token, status = bearer(), None
+        time.sleep(DELAY * 2 ** (attempt - 1) if attempt else 0)
+        token = bearer()
         try:
             status, raw = send(method, url, token, body)
         except (OSError, http.client.HTTPException) as e:
@@ -103,7 +90,7 @@ def call(method, url, bearer, body=b"", until=float("inf")):
             if 300 <= status < 500 and status not in (401, 408, 429):
                 break
         print(" ".join(f"{method} {urlsplit(url).path}: {problem}".split()), file=sys.stderr)
-    raise Failed(f"{method} {urlsplit(url).path}: {problem}", status)
+    raise Failed(f"{method} {urlsplit(url).path}: {problem}")
 
 
 def oidc_token():
@@ -111,7 +98,7 @@ def oidc_token():
     try:
         return call("GET", url, lambda: os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"])["value"]
     except Failed as e:
-        raise Failed(f"no OIDC token from GitHub: {e}")  # without its status, which is not the registry's
+        raise Failed(f"no OIDC token from GitHub: {e}")
 
 
 def package_files(rec, directory):
@@ -134,7 +121,6 @@ def package_files(rec, directory):
 
 def push(registry, record, directory, bearer=oidc_token):
     """Push the build and return the receipt."""
-    until = time.monotonic() + DEADLINE
     raw = Path(record).read_bytes()
     rec = json.loads(raw)
     run_id, run_attempt = rec["builder"]["run_id"], str(rec["builder"]["run_attempt"])
@@ -145,46 +131,45 @@ def push(registry, record, directory, bearer=oidc_token):
     builds, id = f"{registry}/v1/builds", f"{run_id}-{run_attempt}"
     missing = []
     for turn in range(TRIES):
-        try:
-            build = call("POST", builds, bearer, raw, until)
-        except Failed as e:
-            if e.status == 404:
-                raise NoEndpoint(str(e))
-            raise
+        build = call("POST", builds, bearer, raw)
         if build.get("id") != id:
             raise Failed(f"the registry answered for build {str(build.get('id'))[:100]!r}, not {id}")
         if build.get("status") == "stored":
             return build
         missing = build.get("missing") or []
         if not missing:  # still being finalized
-            pause(DELAY * 2 ** turn, until)
+            time.sleep(DELAY * 2 ** turn)
         for digest in missing:
             if digest not in files:
                 raise Failed(f"the registry asks for {digest}, which the record does not name")
             print(f"sending {files[digest].name} ({files[digest].stat().st_size} bytes)")
-            call("PUT", f"{builds}/{id}/files/{digest}", bearer, files[digest], until)
+            call("PUT", f"{builds}/{id}/files/{digest}", bearer, files[digest])
     raise Failed(f"not stored after {TRIES} rounds, still missing: {', '.join(missing) or 'nothing'}")
+
+
+def expired(*_):
+    raise Failed(f"not stored within {DEADLINE} seconds")
 
 
 def main(record, directory, receipt):
     failed = False
+    # An alarm, since a socket's timeout starts again with every byte: this ends a transfer under way.
+    signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, DEADLINE)
     try:
         build = push(os.environ["REGISTRY"].rstrip("/"), record, directory)
-    except NoEndpoint as e:
-        status, line = "no-endpoint", f"registry has no push endpoint ({e})"
-        failed = os.environ.get("PUSH_REQUIRED") == "true"
+        signal.setitimer(signal.ITIMER_REAL, 0)
     except Failed as e:
-        status, line, failed = "failed", f"push failed: {e}", True
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        line, failed = f"push failed: {e}", True
     else:
         Path(receipt).write_text(json.dumps(build, indent=2) + "\n")
-        status = "stored"
         line = "; ".join([f"build {build.get('id')} stored, trust {build.get('trust')}", *(build.get("reasons") or [])])
     line = " ".join(line.split())  # the registry's words, on one line: a new one could start a workflow command
     print(f"::error::{line}" if failed else line)
-    for var, text in (("GITHUB_OUTPUT", f"status={status}"), ("GITHUB_STEP_SUMMARY", f"### Registry\n\n{line}")):
-        if os.environ.get(var):
-            with open(os.environ[var], "a") as f:
-                print(text, file=f)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            print(f"### Registry\n\n{line}", file=f)
     return int(failed)
 
 

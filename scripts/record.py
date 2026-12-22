@@ -4,7 +4,8 @@ package files it names.
 
 Usage: CONTEXT=... GH_TOKEN=... record.py OUT
 
-CONTEXT is JSON: `builder`, `repository`, `ref`, `subdir`, and `resolved`, the outputs of resolve.py.
+CONTEXT is JSON: `builder`, `repository`, `ref`, `subdir`, `resolved`, the outputs of resolve.py, and
+`source`, the source job's outputs `artifact` and `sha256`, which every other job was given.
 Writes OUT/record.json and OUT/files/<artifact>/<file>.
 
 A job that ran package code may upload anything, under any name. So what a job is (config, platform,
@@ -12,7 +13,9 @@ R line, image, distribution) comes from its name and `resolved`, which package c
 and from an artifact comes one file, of one exact name, copied out of the zip without unpacking it.
 From the job itself come three claims, in its step "Conclude: {config}: {R version}: {verdict}:
 {artifact id}" (r-universe's convention, docker.yml's too): the R version and the artifact id are
-checked here, the verdict cannot be.
+checked here, the verdict cannot be. A step "Source: {artifact id}: {sha256}", named by the workflow,
+says which source package the job was given. All must have been given `source`, and the file read here
+must be that too, so a re-run never pairs a binary with a source package it was not built from.
 
 Anything that does not fit raises Rejected: the summary job fails and no record is written. Only a
 source job that failed makes a `failed:source` record. Schema: seandavi/bioc-infrastructure#288.
@@ -32,6 +35,7 @@ from pathlib import Path
 
 CONCLUDE = re.compile(r"Conclude: (?P<config>[^:]+): (?P<r>\d+\.\d+\.\d+)?: "
                       r"(?P<verdict>OK|NOTE|WARNING|ERROR|FAILURE|FAIL): *(?P<artifact>\d*) *", re.A)
+SOURCE = re.compile(r"Source: (?P<artifact>\d+): (?P<sha256>[0-9a-f]{64})", re.A)
 PACKAGE_FILE = re.compile(r"\.(tar\.\w+|tgz|zip)$", re.I)
 MAX_BYTES = 1 << 30  # of an artifact or a package file; the registry has its own, lower limit
 CLOCKS = datetime.timedelta(minutes=1)  # GitHub's job and artifact times may disagree by this much
@@ -76,6 +80,17 @@ def conclusion(job, want, r_line):
     if said["r"] and not said["r"].startswith(f"{r_line}."):
         raise Rejected(f"{job['name']}: ran R {said['r']}, not {r_line}")
     return said["r"], said["verdict"], said["artifact"] or None
+
+
+def given(job):
+    """The (artifact id, sha256) of the source package a job was given; None if it did not get that far."""
+    steps = [s["name"] for s in job.get("steps") or [] if s["name"].startswith("Source")]
+    if not steps:
+        return None
+    said = SOURCE.fullmatch(steps[0])
+    if len(steps) != 1 or not said:
+        raise Rejected(f"{job['name']}: cannot read {steps!r}")
+    return said["artifact"], said["sha256"]
 
 
 def when(text):
@@ -129,6 +144,7 @@ def record(ctx, attempts, artifacts, files, fetch):
     if len({j["name"] for j in jobs}) != len(jobs):
         raise Rejected("two jobs have the same name")
     want_by_name = expected(run)
+    source = ctx["source"]["artifact"] or "", ctx["source"]["sha256"] or ""  # what the source job says it made
     out_jobs, tarball, binaries = [], None, []
     for j in jobs:
         want = want_by_name.get(j["name"])  # none for resolve: recorded, but it reports nothing
@@ -137,6 +153,10 @@ def record(ctx, attempts, artifacts, files, fetch):
         attempt = next(n for n, before in enumerate(attempts, 1)
                        if any((b["name"], b["started_at"]) == (j["name"], j["started_at"]) for b in before))
         origin = {"attempt": attempt, "inherited": attempt < this}
+        used = given(j) if want and want["config"] != "source" else None
+        if used and used != source:
+            raise Rejected(f"{j['name']}: was given source artifact {used[0]} (sha256 {used[1]}), "
+                           f"but this run's is {source!r}")
         artifact = facts = None
         if id:
             a = claimed(j, want, id, artifacts)
@@ -160,18 +180,22 @@ def record(ctx, attempts, artifacts, files, fetch):
         if want["config"] == "source":
             tarball = facts
         else:
+            if not used:
+                raise Rejected(f"{j['name']}: does not say which source package it was given")
             binaries.append({**facts, **{k: want[k] for k in ("os", "distro", "arch", "config", "image")},
-                             "r_version": r_version, "check": verdict, "job_id": j["id"]})
+                             "r_version": r_version, "check": verdict, "job_id": j["id"],
+                             "source_artifact_id": int(used[0]), "source_sha256": used[1]})
 
     by_name = {j["name"]: j for j in out_jobs}
-    resolve, source = by_name.get("resolve"), by_name.get("build / source")
+    resolve, source_job = by_name.get("resolve"), by_name.get("build / source")
+    read = (str(tarball["artifact_id"]), tarball["sha256"]) if tarball else ("", "")
+    if read != source:
+        raise Rejected(f"the source job's outputs name {source!r}, but its artifact holds {read!r}")
     if tarball:
         status = "ok"
-        for b in binaries:  # every platform's job was given this run's source artifact, by id
-            b["source_sha256"] = tarball["sha256"]
     elif resolve and resolve["conclusion"] != "success":
         status = "failed:resolve"
-    elif source and source["conclusion"] != "success" and source["verdict"] != "OK" and not binaries:
+    elif source_job and source_job["conclusion"] != "success" and source_job["verdict"] != "OK" and not binaries:
         status = "failed:source"
     else:
         raise Rejected("there is no source package, and no failed source job to explain that")
@@ -179,7 +203,9 @@ def record(ctx, attempts, artifacts, files, fetch):
         "schema_version": "2", "builder": ctx["builder"],
         "package": run.get("package") or None, "version": run.get("version") or None, "status": status,
         "source": {"git_url": ctx["repository"], "ref": ctx["ref"], "branch": run.get("branch") or None,
-                   "commit": run.get("sha") or None, "subdir": ctx["subdir"]},
+                   "commit": run.get("sha") or None, "subdir": ctx["subdir"],
+                   # whether the commit was its branch's head when the run started
+                   "branch_head": {"true": True, "false": False}.get(run.get("branch_head"))},
         "bioc_branch": run.get("branch") or None, "universe": run.get("universe") or None,
         "tarball": tarball, "jobs": out_jobs, "binaries": binaries,
     }

@@ -17,7 +17,7 @@ on:
         description: r-universe the dependencies come from; empty picks the branch's own
         default: ''
       branch:
-        description: Upstream branch a sha ref is on (devel or RELEASE_3_24); ignored when ref is a branch name
+        description: Branch a sha ref is on (devel or RELEASE_3_24), which is checked; ignored when ref is a branch name
         default: ''
       subdir:
         description: Package subdirectory, if any
@@ -43,6 +43,7 @@ jobs:
     outputs:
       sha: ${{ steps.r.outputs.sha }}
       branch: ${{ steps.r.outputs.branch }}
+      branch_head: ${{ steps.r.outputs.branch_head }}
       package: ${{ steps.r.outputs.package }}
       version: ${{ steps.r.outputs.version }}
       sourcepkg: ${{ steps.r.outputs.sourcepkg }}
@@ -69,15 +70,20 @@ jobs:
         run: python3 -I scripts/resolve.py
       - id: image
         # The tag's per-arch digests, so the docker jobs run, and the record names, one exact image.
+        # Fails unless there is a digest for both.
         if: ${{ !contains(inputs.skip, 'docker') }}
         env:
           TAG: ${{ steps.r.outputs.branch }}
+        shell: bash  # explicit, for pipefail: the default shell has none
         run: |
           repo=bioconductor/bioconductor_docker
-          docker buildx imagetools inspect --raw "$repo:$TAG" | jq -c --arg repo "$repo" '
-            [.manifests[] | select(.platform.os == "linux")
-             | {(if .platform.architecture == "amd64" then "x86_64" else .platform.architecture end):
-                "\($repo)@\(.digest)"}] | add' | sed 's/^/images=/' | tee -a "$GITHUB_OUTPUT"
+          images=$(docker buildx imagetools inspect --raw "$repo:$TAG" | jq -ec --arg repo "$repo" '
+            def digest($arch): [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest]
+              | if length == 1 and (.[0] | test("^sha256:[0-9a-f]{64}$")) then "\($repo)@\(.[0])"
+                else error("not one \($arch) image: \(.)") end;
+            {x86_64: digest("amd64"), arm64: digest("arm64")}')
+          [ "$images" ]  # jq calls no input at all a success
+          echo "images=$images" | tee -a "$GITHUB_OUTPUT"
 
   build:
     needs: resolve
@@ -106,10 +112,9 @@ jobs:
       tag: ${{ needs.resolve.outputs.branch }}
       images: ${{ needs.resolve.outputs.images }}
       distro: ${{ needs.resolve.outputs.distro }}
-      r: ${{ needs.resolve.outputs.r }}
-      package: ${{ needs.resolve.outputs.package }}
       sourcepkg: ${{ needs.resolve.outputs.sourcepkg }}
       artifact: ${{ needs.build.outputs.artifact }}
+      sha256: ${{ needs.build.outputs.sha256 }}
       universe: ${{ needs.resolve.outputs.universe }}
 
   summary:
@@ -141,7 +146,8 @@ jobs:
                          "run_url": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
                          "correlation_id": ${{ toJSON(inputs.run_id) }}},
              "repository": ${{ toJSON(inputs.repository) }}, "ref": ${{ toJSON(inputs.ref) }},
-             "subdir": ${{ toJSON(inputs.subdir) }}, "resolved": ${{ toJSON(needs.resolve.outputs) }}}
+             "subdir": ${{ toJSON(inputs.subdir) }}, "resolved": ${{ toJSON(needs.resolve.outputs) }},
+             "source": {"artifact": ${{ toJSON(needs.build.outputs.artifact) }}, "sha256": ${{ toJSON(needs.build.outputs.sha256) }}}}
         run: |
           python3 -I scripts/record.py delivery
           jq -r '"### \(.package) \(.version): \(.status)", "",
@@ -169,9 +175,8 @@ jobs:
     # Sends the record and the files it names to the registry (ADR 0021 in
     # seandavi/bioc-infrastructure). Failed builds are sent too. The registry checks this job's
     # OIDC token, so nothing here is a secret. The job runs only this repository's code, and sees
-    # nothing of the package but the files the summary job picked.
-    # Repository variable REGISTRY_PUSH: "required" once the registry must have the endpoint, "off"
-    # to never push (a fork); unset, a registry without the endpoint is reported and that is all.
+    # nothing of the package but the files the summary job picked. No receipt, and the run fails.
+    # A fork sets the repository variable REGISTRY_PUSH to "off", since the registry refuses its builds.
     needs: summary
     # Only main pushes: the registry accepts only tokens that name the environment registry-push,
     # which is limited to main and which no other job uses.
@@ -192,26 +197,11 @@ jobs:
           artifact-ids: ${{ needs.summary.outputs.delivery }}
           path: delivery
       - name: Push the build
-        id: push
         env:
           REGISTRY: ${{ vars.REGISTRY || 'https://registry.bioconductor.org' }}
-          PUSH_REQUIRED: ${{ vars.REGISTRY_PUSH == 'required' }}
         run: python3 -I scripts/push.py delivery/record.json delivery/files receipt.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.push.outputs.status == 'stored'
         with:
           name: receipt
           path: receipt.json
           overwrite: true
-      - name: Hint the registry
-        # DELETE this step once pushes are stored: until then the registry pulls the run itself
-        # after "look at this run now" (seandavi/bioc-infrastructure#297). The body names the run
-        # and nothing else, and the registry's sweep finds runs this misses.
-        if: ${{ !cancelled() && steps.push.outputs.status != 'stored' }}
-        continue-on-error: true
-        env:
-          BODY: '{"gh_repo": ${{ toJSON(github.repository) }}, "run_id": ${{ github.run_id }}}'
-        run: |
-          curl -sS --max-time 300 -X POST https://registry.bioconductor.org/intake/hint \
-            -H 'content-type: application/json' -d "$BODY" | tee hint.json
-          echo; jq -r '"", "hint: \(.status // .error) \(.trust // "") \((.reasons // []) | join("; "))"' hint.json >> "$GITHUB_STEP_SUMMARY"

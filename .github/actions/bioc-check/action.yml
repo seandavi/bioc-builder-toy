@@ -22,6 +22,7 @@ runs:
         Rscript "${GITHUB_ACTION_PATH}/prep.R"
         Rscript "${GITHUB_ACTION_PATH}/bioccheck.R" "$SOURCEPKG" 2> >(tee -a output.log >&2) || CHECKFAILED=1
         sed -e 's/\x1b\[[0-9;]*m//g' -i.bak output.log
+        mv "$(dirname "$SOURCEPKG")"/*.BiocCheck . # Local change: BiocCheck writes next to the source package
         cp -f output.log *.BiocCheck
         test -z "$CHECKFAILED"
       env:
