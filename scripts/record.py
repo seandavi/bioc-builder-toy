@@ -208,7 +208,6 @@ def record(ctx, attempts, artifacts, files, fetch):
                    "branch_head": {"true": True, "false": False}.get(run.get("branch_head"))},
         "bioc_branch": run.get("branch") or None, "universe": run.get("universe") or None,
         "skip": ctx["skip"],  # as asked for; the registry publishes only builds that skipped nothing
-        "skip": ctx["skip"],  # as asked for: the registry publishes only builds that skipped nothing
         "tarball": tarball, "jobs": out_jobs, "binaries": binaries,
     }
 
