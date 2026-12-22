@@ -25,6 +25,12 @@ on:
       skip:
         description: Platforms to skip, e.g. "macos windows linux docker"
         default: ''
+      memory:
+        # Below what the runner has (16 GB), so that a package that takes too much is killed and its job
+        # fails. Without a limit it takes the runner down, which looks like GitHub's fault, not its own.
+        # The scheduler passes nothing, so this default is what it gets: raise it with larger runners.
+        description: Memory limit of each Linux container, as Docker writes it
+        default: 12g
       run_id:
         description: Caller's correlation id, shown in the run name
         default: ''
@@ -100,6 +106,7 @@ jobs:
       compiled: ${{ needs.resolve.outputs.compiled }}
       subdir: ${{ inputs.subdir }}
       skip: ${{ inputs.skip }}
+      memory: ${{ inputs.memory }}
       universe: ${{ needs.resolve.outputs.universe }}  # dependencies come from <universe>.r-universe.dev
 
   docker:
@@ -115,6 +122,7 @@ jobs:
       sourcepkg: ${{ needs.resolve.outputs.sourcepkg }}
       artifact: ${{ needs.build.outputs.artifact }}
       sha256: ${{ needs.build.outputs.sha256 }}
+      memory: ${{ inputs.memory }}
       universe: ${{ needs.resolve.outputs.universe }}
 
   summary:

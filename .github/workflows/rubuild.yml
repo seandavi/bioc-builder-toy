@@ -60,6 +60,10 @@ on:
         description: Max build time in minutes
         type: number
         default: 90  # what r-universe gives Bioconductor packages
+      memory:
+        description: Memory limit of a Linux container, as Docker writes it (build-package.yml says why)
+        type: string
+        required: true
     outputs:
       artifact:
         description: "ID of the artifact with the source package, if R CMD build made one"
@@ -88,6 +92,7 @@ jobs:
     timeout-minutes: 150
     container:
       image: ${{ inputs.image }}
+      options: --memory=${{ inputs.memory }} --memory-swap=${{ inputs.memory }}
       volumes:
         - /usr:/host/usr
     defaults:
@@ -175,6 +180,7 @@ jobs:
         arch: ${{ fromJSON(inputs.compiled && '["x86_64","arm64"]' || '["x86_64"]') }}
     container:
       image: ${{ inputs.image }}
+      options: --memory=${{ inputs.memory }} --memory-swap=${{ inputs.memory }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -415,6 +421,7 @@ jobs:
     continue-on-error: true  # advisory: it never fails the run, and its verdict is in the record
     container:
       image: ${{ inputs.image }}
+      options: --memory=${{ inputs.memory }} --memory-swap=${{ inputs.memory }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:

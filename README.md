@@ -173,7 +173,12 @@ repository variable `REGISTRY_PUSH` to `off`.
 [`just`](https://github.com/casey/just) is optional: each recipe is one `gh` command, e.g.
 `gh workflow run build-package.yml -f repository=<url> -f ref=<branch|sha>`. The workflow
 also takes `subdir`, `skip`, `universe`, `branch` (the branch the commit is on, required when `ref` is
-a sha) and `run_id` (shown in the run name). The URL must be `https`.
+a sha), `memory` and `run_id` (shown in the run name). The URL must be `https`.
+
+Every Linux container (`source`, `linux`, `bioc-checks`, `docker`) may use 12 GB of a runner's 16, as in
+r-universe's Bioconductor checks: a package that needs more fails, instead of taking the runner down. The
+input `memory` changes that for one run (`-f memory=28g`); on larger runners, change its default in
+`build-package.yml`. Windows and macOS jobs have no limit.
 
 `skip` takes any of `linux`, `windows`, `macos` and `docker`. To take dependencies from another
 r-universe, add `-f universe=<name>`.
