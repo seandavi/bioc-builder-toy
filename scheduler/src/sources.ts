@@ -62,32 +62,36 @@ export class NoSuchRepository extends Error {}
 /**
  * Branch heads from GET <repo>/info/refs?service=git-upload-pack (protocol v0 pkt-lines).
  * git.bioconductor.org ignores Git-Protocol: version=2, so there is no ref-prefix to ask with and
- * every branch comes back (about 1.6 KB per package). A truncated answer throws: a missing branch
- * must mean that the package has no such branch.
+ * every branch comes back (about 1.6 KB per package). Anything but a complete advertisement throws:
+ * a missing branch must mean that the package has no such branch.
  */
 export function parseBranchHeads(body: ArrayBuffer | Uint8Array): Map<string, string> {
   // latin1: one character per byte, because pkt-line lengths count bytes.
   const text = new TextDecoder("latin1").decode(body);
-  const heads = new Map<string, string>();
-  let at = 0;
-  let flushes = 0;
-  while (at < text.length) {
+  const lines: (string | null)[] = []; // null: a flush
+  for (let at = 0; at < text.length; ) {
     const hex = text.slice(at, at + 4);
     if (!/^[0-9a-fA-F]{4}$/.test(hex)) throw new Error("malformed pkt-line");
     const length = parseInt(hex, 16);
-    if (length === 0) {
-      flushes++;
-      at += 4;
-      continue;
-    }
-    if (length < 4 || at + length > text.length) throw new Error("truncated ref advertisement");
-    const line = text.slice(at + 4, at + length);
-    if (line.startsWith("ERR ")) throw new NoSuchRepository(line.slice(4, 200).trim());
-    const ref = line.match(/^([0-9a-f]{40}) refs\/heads\/([^\0\n]+)/);
-    if (ref) heads.set(ref[2]!, ref[1]!);
-    at += length;
+    if (length !== 0 && (length < 4 || at + length > text.length)) throw new Error("truncated ref advertisement");
+    lines.push(length ? text.slice(at + 4, at + length) : null);
+    at += length || 4;
   }
-  // One flush after "# service=...", one after the last ref.
-  if (flushes < 2) throw new Error("truncated ref advertisement");
+  if (lines[0]?.trimEnd() !== "# service=git-upload-pack" || lines[1] !== null) throw new Error("not a ref advertisement");
+  const first = lines[2];
+  if (first?.startsWith("ERR ")) {
+    // What gitolite says about a name it does not know. Any other error is the server's trouble.
+    if (/ DENIED by fallthru/.test(first)) throw new NoSuchRepository(first.slice(4, 200).trim());
+    throw new Error(`the git server reported: ${first.slice(4, 150).trim()}`);
+  }
+  if (lines.length < 4 || lines.indexOf(null, 2) !== lines.length - 1) throw new Error("truncated ref advertisement");
+  // The first ref carries the capabilities; an empty repository has only those.
+  if (!first?.includes("\0")) throw new Error("not a ref advertisement");
+  const heads = new Map<string, string>();
+  for (const line of lines.slice(2, -1)) {
+    const ref = line!.match(/^([0-9a-f]{40}) ([^\0\n]+)/);
+    if (!ref) throw new Error("malformed ref");
+    if (ref[2]!.startsWith("refs/heads/")) heads.set(ref[2]!.slice("refs/heads/".length), ref[1]!);
+  }
   return heads;
 }

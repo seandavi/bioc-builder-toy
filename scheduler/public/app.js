@@ -16,10 +16,10 @@ function h(tag, attributes = {}, ...children) {
 
 const STAGE_NAMES = {
   source: "Source", "linux-x86_64": "Linux x86_64", "linux-arm64": "Linux arm64", windows: "Windows",
-  macos: "macOS", wasm: "Wasm", bioccheck: "BiocCheck", container: "Container",
+  macos: "macOS", bioccheck: "BiocCheck", container: "Container",
 };
 const STATE_WORDS = {
-  waiting: "waiting", queued: "queued", running: "running", passed: "passed", failed: "failed", lost: "machine lost", none: "not built",
+  waiting: "waiting", queued: "queued", running: "running", passed: "passed", advice: "has advice", failed: "failed", lost: "machine lost", none: "not built",
 };
 const REASONS = { commit: "new commit", epoch: "new build setup", manual: "by hand", retry: "retry after a machine failure" };
 const VERDICTS = { passed: "passed", failed: "failed", infrastructure: "machine failure", "dispatch-error": "did not start" };
@@ -31,6 +31,7 @@ const MARKS = {
   running: "M4.5 2.8v10.4L13 8z",
   passed: "M2.8 8.6l3.4 3.4 7-8",
   failed: "M3.6 3.6l8.8 8.8M12.4 3.6l-8.8 8.8",
+  advice: "M8 2.8v.7M8 7v6.2",
   lost: "M8 2.5v6.5M8 12.2v1.3",
   none: "M4 8h8",
   feed: "M3.5 12.5h.01M3.5 8a4.5 4.5 0 0 1 4.5 4.5M3.5 3.5a9 9 0 0 1 9 9",
@@ -96,7 +97,7 @@ function stageCell(cell) {
   const time = cell.state === "running" && cell.started_at ? clock("since", cell.started_at)
     : cell.started_at && cell.completed_at && cell.state !== "none" ? duration(cell.completed_at - cell.started_at) : null;
   // R CMD check's word when it says more than passed or failed do.
-  const verdict = cell.verdict && !["OK", "FAIL"].includes(cell.verdict) && ["passed", "failed"].includes(cell.state) ? cell.verdict : null;
+  const verdict = cell.verdict && !["OK", "FAIL"].includes(cell.verdict) && ["passed", "advice", "failed"].includes(cell.state) ? cell.verdict : null;
   return h("li", { class: `cell s-${cell.state}` },
     h("span", { class: "track", "aria-hidden": "true" }),
     h("span", { class: "stage" }, STAGE_NAMES[cell.stage] ?? cell.stage),
@@ -139,6 +140,11 @@ function wantedRow(r) {
 function queueRow(r) {
   return h("li", {}, h("span", { class: "subject" }, packageLink(r), " ", streamTag(r), " ", commitLink(r)),
     h("span", { class: "why" }, reason(r)), h("span", { class: "fine" }, `waits for ${r.waits_for}, `, clock("since", r.queued_at)));
+}
+
+function reviewRow(r) {
+  return h("li", {}, h("span", { class: "subject" }, packageLink(r), " ", streamTag(r), " ", commitLink(r)),
+    h("span", { class: "why" }, "sent ", clock("ago", r.dispatched_at)), h("code", {}, r.id));
 }
 
 function commitRow(r) {
@@ -192,10 +198,10 @@ function drawStatus() {
   let sweep;
   if (s.sweep) {
     const meter = h("progress", { max: s.sweep.total, value: s.sweep.checked, "aria-label": "Sweep progress" });
-    sweep = [meter, ` ${number.format(s.sweep.checked)} of ${number.format(s.sweep.total)} packages`];
+    sweep = [meter, ` ${number.format(s.sweep.checked)} of ${number.format(s.sweep.total)} packages`, s.sweep.deferred ? `, ${number.format(s.sweep.deferred)} to try again` : ""];
   } else if (last) {
     sweep = [clock("ago", last.finished_at), `, ${plural(last.found, "new commit")}`,
-      last.errors ? `, ${last.errors} unreachable` : "", ". Next ", clock("until", s.next_sweep), "."];
+      last.unread ? h("strong", { class: "incomplete" }, `, ${number.format(last.unread)} of ${number.format(last.total)} packages not read`) : "", ". Next ", clock("until", s.next_sweep), "."];
   } else sweep = ["starts soon"];
   const t = state.today;
   const counts = t && (dry
@@ -208,6 +214,7 @@ function drawStatus() {
 
   // In a dry run the page is about what would be built; live, about what is.
   $("inflight-section").hidden = dry && !building;
+  $("review-section").hidden = !state.review?.length;
   $("queue-section").hidden = dry && !state.queued;
   $("recent-section").hidden = dry && !state.recent?.length;
   $("would-h").textContent = dry ? "Would be built" : "Watched only: would be built";
@@ -220,6 +227,9 @@ function drawInflight() {
   if (!rows.length) return show("inflight", empty("No build is running. The next one starts when a package on the build list gets a new commit."));
   const heads = h("div", { class: "heads", "aria-hidden": "true" }, h("span", {}, "Package"), h("div", { class: "cells" }, Object.values(STAGE_NAMES).map((n) => h("span", {}, n))));
   show("inflight", heads, list(rows, inflightRow, { class: "builds" }));
+}
+function drawReview() {
+  show("review", list(state.review, reviewRow, { class: "rows review" }));
 }
 function drawQueue() {
   const more = state.queued - state.queue.length;
@@ -242,7 +252,7 @@ function drawCommits() {
   knownCommits = new Set(state.commits.map((c) => String(c.id)));
 }
 
-const DRAW = { status: drawStatus, today: drawStatus, queued: drawStatus, inflight: drawInflight, queue: drawQueue, would_build: drawWould, recent: drawRecent, commits: drawCommits };
+const DRAW = { status: drawStatus, today: drawStatus, queued: drawStatus, inflight: drawInflight, review: drawReview, queue: drawQueue, would_build: drawWould, recent: drawRecent, commits: drawCommits };
 
 let finishedIds = null;
 function announceFinished() {
@@ -253,8 +263,10 @@ function announceFinished() {
   if (fresh.length) $("announce").textContent = fresh.map((r) => `${r.package} ${r.stream}: ${VERDICTS[r.verdict]}`).join(". ");
 }
 
-function receive(message) {
-  clockOffset = message.now - Date.now();
+function receive(message, cached = false) {
+  // A cached answer is some seconds old, so it can only show that the scheduler's clock is further ahead.
+  const offset = message.now - Date.now();
+  clockOffset = cached && lastHeard ? Math.max(clockOffset, offset) : offset;
   lastHeard = Date.now();
   Object.assign(state, message.sections);
   $("main").hidden = $("vitals").hidden = false;
@@ -266,23 +278,52 @@ function receive(message) {
 
 // ---- Connection ----
 
+/** The server's close code for "too many viewers": read the cached state instead. */
+const TRY_POLLING = 4429;
+const POLL_EVERY = 15000;
 let lastHeard = 0;
 let socket = null;
 let failures = 0;
 let retryAt = 0;
+let full = false;
+let polling = 0;
 
 function setLink(kind) {
   $("link-state").dataset.state = kind;
   document.documentElement.dataset.link = kind;
-  $("retry").hidden = kind !== "lost";
+  $("retry").hidden = kind !== "lost" && kind !== "polling";
   drawLink();
 }
 function drawLink() {
   const kind = $("link-state").dataset.state;
   const seen = lastHeard ? `last update ${ago(Date.now() - lastHeard)}` : "nothing received yet";
   const text = kind === "live" ? "Live" : kind === "demo" ? "Demo" : kind === "connecting" ? "Connecting"
+    : kind === "polling" ? `${full ? "Too many viewers for live updates" : "No live connection"}: updating every ${POLL_EVERY / 1000} seconds.`
     : `Not live, ${seen}. Next try ${retryAt - Date.now() < 1500 ? "now" : `in ${Math.ceil((retryAt - Date.now()) / 1000)}s`}.`;
   if ($("link-text").textContent !== text) $("link-text").textContent = text;
+}
+
+/** Without a live connection: read the cached state now and then, while connect() keeps trying. */
+async function poll() {
+  try {
+    const response = await fetch("api/state");
+    if (!response.ok) throw new Error(response.status);
+    const { now: at, ...sections } = await response.json();
+    if (!polling) return; // connected meanwhile
+    receive({ now: at, sections }, true);
+    setLink("polling");
+  } catch {
+    if (polling) setLink("lost");
+  }
+}
+function startPolling() {
+  if (polling) return;
+  polling = setInterval(() => { if (!document.hidden) poll(); }, POLL_EVERY);
+  poll();
+}
+function stopPolling() {
+  clearInterval(polling);
+  polling = 0;
 }
 
 function connect() {
@@ -291,15 +332,17 @@ function connect() {
   const mine = (socket = new WebSocket(new URL("live", location.href.replace(/^http/, "ws"))));
   let pong = Date.now();
   let ping = 0;
-  const lost = () => {
+  const lost = (event) => {
     if (mine !== socket) return; // a newer connection has taken over
     clearInterval(ping);
     socket = null;
     failures++;
-    // 1, 2, 4 ... 30 seconds, spread out so that viewers do not all return at once.
-    retryAt = Date.now() + Math.min(30000, 1000 * 2 ** (failures - 1)) * (0.75 + Math.random() / 2);
-    setLink("lost");
-    if (failures === 3) $("announce").textContent = "Connection lost. The page shows old data and keeps trying.";
+    full = event?.code === TRY_POLLING;
+    // 1, 2, 4 ... 30 seconds, or two minutes if there is no room; spread out so that viewers do not all return at once.
+    retryAt = Date.now() + (full ? 120000 : Math.min(30000, 1000 * 2 ** (failures - 1))) * (0.75 + Math.random() / 2);
+    if (full || failures >= 3) startPolling();
+    if (!polling) setLink("lost");
+    if (failures === 3 && !full) $("announce").textContent = "Live connection lost. The page keeps trying.";
   };
   mine.onmessage = ({ data }) => {
     if (mine !== socket) return;
@@ -307,24 +350,26 @@ function connect() {
     if (data === "pong") return;
     if (failures >= 3) $("announce").textContent = "Connected again.";
     failures = 0;
+    stopPolling();
     receive(JSON.parse(data));
     if ($("link-state").dataset.state !== "live") setLink("live");
   };
   mine.onclose = lost;
-  // A connection can die without saying so: no answer to a ping for a minute means that it has.
+  // A connection can die without saying so: no answer to a ping means that it has. The server drops a
+  // page that has not pinged for 3 minutes; browsers slow this timer to once a minute in the background.
   ping = setInterval(() => {
     if (mine !== socket) return clearInterval(ping);
-    if (Date.now() - pong > 60000) { mine.close(); lost(); } else if (mine.readyState === WebSocket.OPEN) mine.send("ping");
+    if (Date.now() - pong > 90000) { mine.close(); lost(); } else if (mine.readyState === WebSocket.OPEN) mine.send("ping");
   }, 20000);
 }
 
 // ---- Start ----
 
 const stateLegend = (states) => states.map((s) => h("span", { class: `key s-${s}` }, mark(s), STATE_WORDS[s]));
-show("stage-legend", h("p", {}, "One line per build, from the source package through the platforms to the container image. Under each stage: its time so far or in total, and the check's word when there is one (NOTE, WARNING, ERROR). A queued stage waits for a machine; a waiting one for an earlier stage. A stage is not built when the package has no use for it."),
+show("stage-legend", h("p", {}, "One line per build, from the source package through the platforms to the container image. Under each stage: its time so far or in total, and the check's word when there is one (NOTE, WARNING, ERROR). A queued stage waits for a machine; a waiting one for an earlier stage. A stage is not built when the package has no use for it; there is no macOS build for devel. BiocCheck only advises: a build passes whatever it says."),
   h("p", { class: "keys" }, stateLegend(Object.keys(STATE_WORDS))));
 show("recent-legend", h("p", {}, `The marks are the stages in order: ${Object.values(STAGE_NAMES).join(", ")}. Then how long the run took, and whether the registry has the build. "Undelivered" means no receipt after 30 minutes.`),
-  h("p", { class: "keys" }, stateLegend(["passed", "failed", "lost", "none"])));
+  h("p", { class: "keys" }, stateLegend(["passed", "advice", "failed", "lost", "none"])));
 show("signal-legend", h("p", {}, "New branch heads, newest first, and the signal that found each one first."),
   h("p", { class: "keys" }, h("span", { class: "key" }, mark("feed"), "feed, read every 5 minutes"), h("span", { class: "key" }, mark("sweep"), "sweep of all branches, every 4 hours"), h("span", { class: "key" }, mark("manual"), "by hand")));
 

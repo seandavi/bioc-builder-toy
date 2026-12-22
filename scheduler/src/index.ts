@@ -1,13 +1,15 @@
 // The Worker: routes, and the Durable Object that hosts the scheduler (src/core.ts).
 import { DurableObject } from "cloudflare:workers";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import buildList from "../build-list.json";
-import { Refused, REPO, SchedulerCore, WORKFLOW } from "./core.ts";
+import { Refused, REPO, SchedulerCore } from "./core.ts";
 import { isPackageName } from "./sources.ts";
-import { validBearer, validSignature } from "./webhook.ts";
+import { clientKey, readLimited, validBearer, validSignature } from "./webhook.ts";
 
 interface Env {
   SCHEDULER: DurableObjectNamespace<Scheduler>;
+  /** Requests per viewer and route that may go past the cache; the numbers are in wrangler.jsonc. */
+  PUBLIC_LIMIT: RateLimit;
   GITHUB_DISPATCH_TOKEN?: string;
   GITHUB_WEBHOOK_SECRET?: string;
   ADMIN_KEY?: string;
@@ -15,13 +17,30 @@ interface Env {
 
 type Reply = { status: 200 | 400 | 403 | 404 | 409 | 502; body: unknown };
 
-const MAX_SOCKETS = 500;
-const MAX_WEBHOOK_BYTES = 5_000_000;
+const MINUTE = 60_000;
+const MAX_SOCKETS = 200;
+/** Per viewer (see clientKey). A few, because colleagues can share an address. */
+const MAX_SOCKETS_EACH = 8;
+/** The page pings every 20 seconds; browsers slow that to once a minute in a background tab. */
+const IDLE_AFTER = 3 * MINUTE;
+/** GitHub's run and job events are well under 100 KB. */
+const MAX_WEBHOOK_BYTES = 1_000_000;
+
+/** Close code that tells the page to poll /api/state: a browser cannot read why an upgrade was refused. */
+const TRY_POLLING = 4429;
+function refuseSocket(reason: string): Response {
+  const { 0: client, 1: server } = new WebSocketPair();
+  server.accept();
+  server.close(TRY_POLLING, reason);
+  return new Response(null, { status: 101, webSocket: client });
+}
 
 export class Scheduler extends DurableObject<Env> {
-  private core: SchedulerCore;
+  protected core: SchedulerCore;
   /** The sections last sent, to send only what changed. Lost on hibernation: then all are sent. */
   private sent: Record<string, string> = {};
+  /** Answers to public requests, kept briefly: each data center has its own cache in front of this. */
+  private answers = new Map<string, { until: number; text: string }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -41,30 +60,49 @@ export class Scheduler extends DurableObject<Env> {
   }
 
   private schedule() {
+    let due: number;
+    try {
+      due = this.core.nextDue();
+    } catch (e) {
+      console.error("could not work out when to wake:", e);
+      due = Date.now() + 5 * MINUTE;
+    }
     // At least a second apart, so that no mistake can turn the alarm into a busy loop.
-    return this.ctx.storage.setAlarm(Math.max(Date.now() + 1000, this.core.nextDue()));
+    return this.ctx.storage.setAlarm(Math.max(Date.now() + 1000, due));
   }
 
   override async alarm() {
     try {
+      this.dropIdle();
       await this.core.tick();
+    } catch (e) {
+      console.error("tick failed:", e);
     } finally {
       await this.schedule();
     }
   }
 
-  /** For the cron: constructing the object has already made sure that there is an alarm. */
-  wake() {}
+  /** For the cron: set the alarm again, whether it is missing, overdue or fine. */
+  async wake() {
+    await this.schedule();
+  }
 
-  // JSON text rather than objects: every caller serializes it anyway.
+  private answer(name: string, seconds: number, make: () => unknown): string {
+    const known = this.answers.get(name);
+    if (known && known.until > Date.now()) return known.text;
+    // JSON text rather than objects: every caller serializes it anyway.
+    const text = JSON.stringify(make());
+    this.answers.set(name, { until: Date.now() + seconds * 1000, text });
+    return text;
+  }
   state() {
-    return JSON.stringify({ now: Date.now(), ...this.core.snapshot() });
+    return this.answer("state", 2, () => ({ now: Date.now(), ...this.core.snapshot() }));
+  }
+  report() {
+    return this.answer("report", 60, () => this.core.dryRunReport());
   }
   decisions(before: number | null, limit: number, pkg: string | null) {
     return JSON.stringify(this.core.decisions(before, limit, pkg));
-  }
-  report() {
-    return JSON.stringify(this.core.dryRunReport());
   }
 
   async github(event: "workflow_run" | "workflow_job", payload: any) {
@@ -78,7 +116,8 @@ export class Scheduler extends DurableObject<Env> {
       const result =
         action === "settings" ? this.core.setSettings(body)
         : action === "versions" ? await this.core.setVersions(body)
-        : action === "epoch" ? await this.core.bumpEpoch(body.stream)
+        : action === "epoch" ? await this.core.bumpEpoch(body.stream, body.confirm)
+        : action === "resolve" ? await this.core.resolveReview(body.id, body.action, body.run_id)
         : action === "build" ? await this.core.buildNow(body.package, body.stream)
         : null;
       await this.schedule();
@@ -91,16 +130,31 @@ export class Scheduler extends DurableObject<Env> {
 
   // ---- Live updates ----
 
-  override async fetch(): Promise<Response> {
-    if (this.ctx.getWebSockets().length >= MAX_SOCKETS) return new Response("Too many viewers; use /api/state", { status: 503 });
-    const { 0: client, 1: server } = new WebSocketPair();
-    this.ctx.acceptWebSocket(server);
+  private viewers(client?: string) {
+    return this.ctx.getWebSockets(client).filter((socket) => socket.readyState === WebSocket.OPEN);
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    const client = clientKey(request.headers.get("cf-connecting-ip"));
+    this.dropIdle();
+    if (this.viewers().length >= MAX_SOCKETS || this.viewers(client).length >= MAX_SOCKETS_EACH) return refuseSocket("too many viewers");
+    const { 0: socket, 1: server } = new WebSocketPair();
+    this.ctx.acceptWebSocket(server, [client]);
+    server.serializeAttachment(Date.now());
     server.send(JSON.stringify({ type: "snapshot", now: Date.now(), sections: this.core.snapshot() }));
-    return new Response(null, { status: 101, webSocket: client });
+    return new Response(null, { status: 101, webSocket: socket });
+  }
+
+  /** Close connections whose page no longer pings. The runtime answers and dates the pings by itself. */
+  protected dropIdle(now = Date.now()) {
+    for (const socket of this.viewers()) {
+      const heard = this.ctx.getWebSocketAutoResponseTimestamp(socket)?.getTime() ?? (socket.deserializeAttachment() as number);
+      if (now - heard > IDLE_AFTER) socket.close(1001, "idle");
+    }
   }
 
   private broadcast() {
-    const sockets = this.ctx.getWebSockets();
+    const sockets = this.viewers();
     if (!sockets.length) {
       this.sent = {}; // the next viewer starts from a snapshot, which `sent` would not describe
       return;
@@ -123,7 +177,10 @@ export class Scheduler extends DurableObject<Env> {
     }
   }
 
-  override webSocketMessage() {} // Viewers have nothing to say.
+  /** Viewers have nothing to say: "ping" is answered without coming here, and anything else ends it. */
+  override webSocketMessage(socket: WebSocket) {
+    socket.close(1008, "this connection only sends");
+  }
   override webSocketClose(socket: WebSocket, code: number) {
     try {
       socket.close(code === 1005 || code === 1006 ? 1000 : code);
@@ -135,29 +192,51 @@ export class Scheduler extends DurableObject<Env> {
 
 // Near git.bioconductor.org, which nearly all of its requests go to.
 const scheduler = (env: Env) => env.SCHEDULER.get(env.SCHEDULER.idFromName("main"), { locationHint: "enam" });
-const json = (text: string, maxAge: number) =>
-  new Response(text, { headers: { "content-type": "application/json; charset=utf-8", "cache-control": `public, max-age=${maxAge}`, "access-control-allow-origin": "*" } });
+const viewer = (c: Context) => clientKey(c.req.header("cf-connecting-ip"));
+const allowed = async (c: Context<{ Bindings: Env }>, route: string) => (await c.env.PUBLIC_LIMIT.limit({ key: `${route} ${viewer(c)}` })).success;
+
+/**
+ * A public answer from this data center's cache. `path` names the answer, not the request, so that
+ * extra or reordered query parameters cannot get past the cache. What does get past it is limited
+ * per viewer before it reaches the object. (The cache does nothing on workers.dev; the limit does.)
+ */
+async function cached(c: Context<{ Bindings: Env }>, path: string, seconds: number, make: () => Promise<string>): Promise<Response> {
+  const key = new URL(path, c.req.url).href;
+  const hit = await caches.default.match(key);
+  if (hit) return hit;
+  if (!(await allowed(c, path.split("?")[0]!))) return c.json({ error: "too many requests; try again in a minute" }, 429, { "retry-after": "60" });
+  const response = new Response(await make(), {
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": `public, max-age=${seconds}`, "access-control-allow-origin": "*" },
+  });
+  c.executionCtx.waitUntil(caches.default.put(key, response.clone()));
+  return response;
+}
 
 const app = new Hono<{ Bindings: Env }>();
 
-app.get("/api/state", async (c) => json(await scheduler(c.env).state(), 5));
-app.get("/api/dry-run-report", async (c) => json(await scheduler(c.env).report(), 60));
-app.get("/api/decisions", async (c) => {
+app.get("/api/state", (c) => cached(c, "/api/state", 5, () => scheduler(c.env).state()));
+app.get("/api/dry-run-report", (c) => cached(c, "/api/dry-run-report", 60, () => scheduler(c.env).report()));
+app.get("/api/decisions", (c) => {
   const number = (name: string) => (/^\d{1,15}$/.test(c.req.query(name) ?? "") ? Number(c.req.query(name)) : null);
+  const before = number("before");
+  const limit = Math.min(Math.max(number("limit") ?? 50, 1), 200);
   const pkg = c.req.query("package") ?? null;
   if (pkg !== null && !isPackageName(pkg)) return c.json({ error: "not a package name" }, 400);
-  return json(await scheduler(c.env).decisions(number("before"), Math.min(Math.max(number("limit") ?? 50, 1), 200), pkg), 5);
+  return cached(c, `/api/decisions?before=${before ?? ""}&limit=${limit}&package=${pkg ?? ""}`, 5, () => scheduler(c.env).decisions(before, limit, pkg));
 });
-app.get("/live", (c) => {
+app.get("/live", async (c) => {
   if (c.req.header("upgrade")?.toLowerCase() !== "websocket") return c.json({ error: "this is a WebSocket; see /api/state" }, 426);
+  if (!(await allowed(c, "/live"))) return refuseSocket("too many connections");
   return scheduler(c.env).fetch(c.req.raw);
 });
 
 app.post("/github/webhook", async (c) => {
   if (!c.env.GITHUB_WEBHOOK_SECRET) return c.json({ error: "no webhook secret is configured" }, 503);
-  if (Number(c.req.header("content-length") ?? 0) > MAX_WEBHOOK_BYTES) return c.json({ error: "too large" }, 413);
-  const body = await c.req.arrayBuffer();
-  if (!(await validSignature(c.env.GITHUB_WEBHOOK_SECRET, body, c.req.header("x-hub-signature-256")))) return c.json({ error: "bad signature" }, 401);
+  const signature = c.req.header("x-hub-signature-256");
+  if (!signature) return c.json({ error: "not signed" }, 401); // before reading anything
+  const body = await readLimited(c.req.raw.body, MAX_WEBHOOK_BYTES);
+  if (!body) return c.json({ error: "too large" }, 413);
+  if (!(await validSignature(c.env.GITHUB_WEBHOOK_SECRET, body, signature))) return c.json({ error: "bad signature" }, 401);
   const event = c.req.header("x-github-event");
   let payload: any;
   try {
@@ -166,9 +245,10 @@ app.post("/github/webhook", async (c) => {
     return c.json({ error: "not JSON; set the webhook's content type to application/json" }, 400);
   }
   if (payload.repository?.full_name !== REPO) return c.json({ ignored: "another repository" });
-  if (event === "workflow_run" && String(payload.workflow_run?.path).startsWith(`.github/workflows/${WORKFLOW}`)) {
-    const { id, run_attempt, display_title, status, conclusion, created_at, run_started_at, updated_at } = payload.workflow_run;
-    await scheduler(c.env).github("workflow_run", { id, run_attempt, display_title, status, conclusion, created_at, run_started_at, updated_at });
+  if (event === "workflow_run" && payload.workflow_run) {
+    // The core decides whether the run is one of ours.
+    const { id, path, event: trigger, head_branch, run_attempt, display_title, status, conclusion, created_at, run_started_at, updated_at } = payload.workflow_run;
+    await scheduler(c.env).github("workflow_run", { id, path, event: trigger, head_branch, run_attempt, display_title, status, conclusion, created_at, run_started_at, updated_at });
   } else if (event === "workflow_job" && payload.workflow_job) {
     const { id, run_id, run_attempt, name, status, conclusion, started_at, completed_at, steps } = payload.workflow_job;
     await scheduler(c.env).github("workflow_job", {
@@ -181,6 +261,7 @@ app.post("/github/webhook", async (c) => {
 
 app.post("/admin/:action", async (c) => {
   if (!c.env.ADMIN_KEY) return c.json({ error: "no admin key is configured" }, 503);
+  if (!(await allowed(c, "/admin"))) return c.json({ error: "too many requests" }, 429);
   if (!(await validBearer(c.env.ADMIN_KEY, c.req.header("authorization")))) return c.json({ error: "bad admin key" }, 401);
   const body = await c.req.json().catch(() => null);
   if (!body || typeof body !== "object") return c.json({ error: "send a JSON object" }, 400);

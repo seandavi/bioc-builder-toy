@@ -64,7 +64,7 @@ ol, ul { list-style: none; }
 .s-passed { --state: var(--passed); }
 .s-failed { --state: var(--failed); }
 .s-running { --state: var(--running); }
-.s-lost { --state: var(--lost); }
+.s-lost, .s-advice { --state: var(--lost); }
 .s-waiting, .s-queued, .s-none { --state: var(--soft); }
 
 /* Header */
@@ -75,6 +75,7 @@ ol, ul { list-style: none; }
 .link-state { color: var(--soft); }
 .lamp { display: inline-block; width: 0.65em; height: 0.65em; margin-right: 0.45em; border: 2px solid var(--soft); border-radius: 50%; }
 [data-state="live"] .lamp { background: var(--passed); border-color: var(--passed); }
+[data-state="polling"] .lamp { background: linear-gradient(90deg, var(--lost) 50%, transparent 50%); border-color: var(--lost); }
 [data-state="lost"] { color: var(--failed); font-weight: 600; }
 [data-state="lost"] .lamp { border-color: var(--failed); border-radius: 0; }
 button { font: inherit; color: inherit; background: none; border: 1px solid currentColor; border-radius: 3px; padding: 0 0.6em; cursor: pointer; }
@@ -110,7 +111,7 @@ h2 { font-size: 1.15rem; font-weight: 600; margin-bottom: 0.6rem; }
 /* Building now: a line of track per build, one segment per stage */
 .heads, .build { display: grid; grid-template-columns: 14rem 1fr; gap: 0 1.2rem; }
 .heads { font-size: 0.85rem; color: var(--soft); padding-bottom: 0.3rem; }
-.cells { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 0 0.3rem; }
+.cells { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 0 0.3rem; }
 .build { padding: 0.8rem 0 0.7rem; border-top: 1px solid var(--line); }
 .who h3 { font-size: 1.1rem; line-height: 1.2; }
 .who .why { display: block; }
@@ -124,6 +125,7 @@ h2 { font-size: 1.15rem; font-weight: 600; margin-bottom: 0.6rem; }
 .s-none .track { border-bottom-style: solid; border-bottom-width: 1px; }
 .s-queued .track { background: none; border: 2px solid var(--rest); }
 .s-lost .track { background: repeating-linear-gradient(90deg, var(--state) 0 6px, transparent 6px 10px); }
+.s-advice .track { background: linear-gradient(var(--state) 0 0) 0 100% / 100% 50% no-repeat; border-top: 1px solid var(--state); }
 .s-running .track { background: repeating-linear-gradient(115deg, var(--state) 0 7px, color-mix(in srgb, var(--state) 45%, var(--ground)) 7px 14px); background-size: 15.45px 100%; }
 .s-running .state, .s-failed .state { font-weight: 600; }
 
@@ -133,6 +135,8 @@ h2 { font-size: 1.15rem; font-weight: 600; margin-bottom: 0.6rem; }
 .rows li { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) 5.5rem; }
 .rows .fine { text-align: right; }
 .numbered .fine { text-align: left; }
+.review code { grid-column: 1 / -1; font: 0.85em ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace; overflow-wrap: anywhere; }
+.incomplete { color: var(--failed); }
 .numbered { counter-reset: place; }
 .numbered li { counter-increment: place; grid-template-columns: 1.4rem minmax(0, 1.2fr) minmax(0, 0.8fr) minmax(0, 1fr); }
 .numbered li::before { content: counter(place); color: var(--soft); }

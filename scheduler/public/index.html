@@ -35,6 +35,12 @@
 
     <div class="columns">
       <div>
+        <section id="review-section" aria-labelledby="review-h" hidden>
+          <h2 id="review-h">Needs review</h2>
+          <div id="review"></div>
+          <p class="legend">GitHub did not answer when these builds were sent, and no run with their id has been found. They may be running or not, so they are not sent again until a maintainer has looked. Each line gives the package, stream, commit, when it was sent, and the id at the end of the run's title.</p>
+        </section>
+
         <section id="queue-section" aria-labelledby="queue-h">
           <h2 id="queue-h">Queue <span class="count" id="queue-count"></span></h2>
           <div id="queue"></div>

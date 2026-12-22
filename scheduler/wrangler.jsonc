@@ -10,7 +10,9 @@
   // One object, named "main", holds all state and does all the work from its alarm.
   "durable_objects": { "bindings": [{ "name": "SCHEDULER", "class_name": "Scheduler" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Scheduler"] }],
-  // Only a watchdog: it wakes the object, which sets its alarm again if there is none.
+  // Per viewer, route and data center: requests that may go past the cache to the object.
+  "ratelimits": [{ "name": "PUBLIC_LIMIT", "namespace_id": "110021", "simple": { "limit": 60, "period": 60 } }],
+  // Only a watchdog: it makes the object set its alarm again.
   "triggers": { "crons": ["*/15 * * * *"] },
   "observability": { "enabled": true }
 }

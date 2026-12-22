@@ -33,12 +33,34 @@ test("git: branch heads of a real ref advertisement", () => {
   assert.equal(heads.has("HEAD"), false);
 });
 
-test("git: a truncated answer throws instead of hiding branches; a missing repository is its own error", () => {
+const pkt = (line: string) => (line.length + 4).toString(16).padStart(4, "0") + line;
+const service = `${pkt("# service=git-upload-pack\n")}0000`;
+
+test("git: a truncated answer throws instead of hiding branches", () => {
   const whole = fixture("info-refs.bin");
   assert.throws(() => parseBranchHeads(whole.subarray(0, whole.length - 30)), /truncated/);
   assert.throws(() => parseBranchHeads(whole.subarray(0, whole.length - 4)), /truncated/);
+  assert.throws(() => parseBranchHeads(Buffer.concat([whole, whole])), /truncated/);
+});
+
+test("git: only a real advertisement counts", () => {
+  const ref = pkt(`${"a".repeat(40)} refs/heads/devel\0caps\n`);
+  assert.equal(parseBranchHeads(Buffer.from(`${service}${ref}0000`)).get("devel"), "a".repeat(40));
   assert.throws(() => parseBranchHeads(Buffer.from("<html>502</html>")), /malformed/);
-  assert.throws(() => parseBranchHeads(Buffer.from("001E# service=git-upload-pack\n00000010ERR FATAL: x")), NoSuchRepository);
+  assert.throws(() => parseBranchHeads(Buffer.from("00000000")), /not a ref advertisement/, "two flushes and nothing else");
+  assert.throws(() => parseBranchHeads(Buffer.from("")), /not a ref advertisement/);
+  assert.throws(() => parseBranchHeads(Buffer.from(`${service}0000`)), /truncated|not a ref/);
+  assert.throws(() => parseBranchHeads(Buffer.from(`${pkt("# service=git-receive-pack\n")}0000${ref}0000`)), /not a ref advertisement/);
+  assert.throws(() => parseBranchHeads(Buffer.from(`${service}${ref}${pkt("rubbish")}0000`)), /malformed ref/);
+  assert.equal(parseBranchHeads(Buffer.from(`${service}${pkt(`${"0".repeat(40)} capabilities^{}\0caps\n`)}0000`)).size, 0, "an empty repository");
+});
+
+test("git: an unknown repository is told from an error of the server", () => {
+  // What git.bioconductor.org sends for a name it does not know.
+  const absent = `${service}${pkt("ERR FATAL: R any packages/nosuchpkg nobody DENIED by fallthru\n(or you mis-spelled the reponame)\n\n")}`;
+  assert.throws(() => parseBranchHeads(Buffer.from(absent)), NoSuchRepository);
+  const fault = () => parseBranchHeads(Buffer.from(`${service}${pkt("ERR upload-pack: out of memory\n")}`));
+  assert.throws(fault, (e) => e instanceof Error && !(e instanceof NoSuchRepository) && /out of memory/.test(e.message));
 });
 
 test("manifest and versions", () => {

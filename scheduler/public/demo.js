@@ -2,7 +2,7 @@
 // It moves by itself, so that the page can be looked at and photographed without a scheduler.
 
 const MIN = 60000;
-const STAGES = ["source", "linux-x86_64", "linux-arm64", "windows", "macos", "wasm", "bioccheck", "container"];
+const STAGES = ["source", "linux-x86_64", "linux-arm64", "windows", "macos", "bioccheck", "container"];
 let id = 1000;
 const hex = (n) => Array.from({ length: n }, () => "0123456789abcdef"[Math.floor(Math.random() * 16)]).join("");
 const cell = (stage, state, started = null, took = null, verdict = null) =>
@@ -20,13 +20,13 @@ export function run(kind, receive) {
       mode: dry ? "dry-run" : "live", paused: false, max_active: 3, feed_every: 5 * MIN,
       streams: [{ stream: "devel", branch: "devel", version: "3.25", epoch: 1 }, { stream: "release", branch: "RELEASE_3_24", version: "3.24", epoch: 1 }],
       feed: ["devel", "release"].map((stream) => ({ stream, checked_at: t - 2 * MIN, changed_at: t - 9 * MIN })),
-      sweep: dry ? { started_at: t - 5 * MIN, checked: 900, total: 2545 } : null,
-      last_sweep: { started_at: t - 96 * MIN, finished_at: t - 84 * MIN, checked: 2545, found: none ? 0 : 3, missing: 0, errors: 0 },
+      sweep: dry ? { started_at: t - 5 * MIN, checked: 900, total: 2545, deferred: 0 } : null,
+      last_sweep: { started_at: t - 96 * MIN, finished_at: t - 84 * MIN, checked: 2545, total: 2545, found: none ? 0 : 3, missing: 0, unread: 0 },
       next_sweep: t + 144 * MIN, watching: 2545, build_list: 20,
       alerts: dry || none ? [] : ["bioconductor.org now says release 3.25 and devel 3.26; the scheduler still uses 3.24 and 3.25."],
     },
     today: { since: t, commits: none ? 0 : 23, would_build: dry ? 23 : 17, started: none ? 0 : 6, passed: none ? 0 : 3, failed: none ? 0 : 1, infrastructure: none ? 0 : 1, undelivered: none ? 0 : 1 },
-    inflight: [], queue: [], queued: 0, would_build: [], recent: [], commits: [],
+    inflight: [], review: [], queue: [], queued: 0, would_build: [], recent: [], commits: [],
   };
   if (!none) {
     const commit = (pkg, stream, ago, signal, subject, feedAfter = null) => ({
@@ -49,24 +49,26 @@ export function run(kind, receive) {
     s.inflight = [
       build(about("DESeq2", "devel"), 19, [
         cell("source", "passed", t - 19 * MIN, 4.2 * MIN), cell("linux-x86_64", "passed", t - 14 * MIN, 7.4 * MIN, "NOTE"), cell("linux-arm64", "failed", t - 14 * MIN, 6.1 * MIN, "ERROR"),
-        cell("windows", "running", t - 13.6 * MIN), cell("macos", "queued"), cell("wasm", "passed", t - 14 * MIN, 3.3 * MIN), cell("bioccheck", "passed", t - 14 * MIN, 5.2 * MIN, "WARNING"), cell("container", "waiting")]),
+        cell("windows", "running", t - 13.6 * MIN), cell("macos", "none"), cell("bioccheck", "advice", t - 14 * MIN, 5.2 * MIN, "ERROR"), cell("container", "waiting")]),
       build(about("BiocParallel", "release"), 6, [
         cell("source", "passed", t - 6 * MIN, 2.1 * MIN), cell("linux-x86_64", "running", t - 3.5 * MIN), cell("linux-arm64", "none"),
-        cell("windows", "running", t - 3.1 * MIN), cell("macos", "lost", t - 3.4 * MIN, 1.2 * MIN), cell("wasm", "running", t - 3.5 * MIN), cell("bioccheck", "running", t - 3.5 * MIN), cell("container", "waiting")]),
+        cell("windows", "running", t - 3.1 * MIN), cell("macos", "lost", t - 3.4 * MIN, 1.2 * MIN), cell("bioccheck", "running", t - 3.5 * MIN), cell("container", "waiting")]),
       build(about("limma", "devel", "manual"), 1, STAGES.map((stage, i) => (i ? cell(stage, "waiting") : cell("source", "running", t - 0.7 * MIN)))),
     ];
+    const unclear = about("Rhtslib", "release");
+    s.review = [{ ...unclear, id: `Rhtslib-${unclear.sha.slice(0, 8)}-${hex(8)}`, state: "review", dispatched_at: t - 26 * MIN, run_id: null, detail: null }];
     s.queue = [["S4Vectors", "devel", "commit", "a free slot"], ["BiocParallel", "release", "retry", "this package's current run"], ["IRanges", "devel", "epoch", "a free slot"]]
       .map(([p, stream, reason, waits_for], i) => ({ ...about(p, stream, reason), epoch: 2, state: "queued", queued_at: t - (9 - 3 * i) * MIN, waits_for }));
     s.queued = 3;
-    const states = (text) => STAGES.map((stage, i) => cell(stage, { p: "passed", f: "failed", l: "lost", "-": "none" }[text[i]], t, 0));
+    const states = (text) => STAGES.map((stage, i) => cell(stage, { p: "passed", a: "advice", f: "failed", l: "lost", "-": "none" }[text[i]], t, 0));
     const done = (a, ago, took, verdict, delivery, text, extra) => ({ ...a, state: "finished", run_id: 50401982592, run_attempt: 1, started_at: t - (ago + took) * MIN, finished_at: t - ago * MIN, verdict, delivery, detail: null, cells: states(text), ...extra });
     s.recent = [
-      done(about("GenomicRanges", "devel"), 12, 24, "passed", "pending", "pppppppp"),
-      done(about("edgeR", "release"), 41, 31, "passed", "delivered", "pppppppp"),
-      done(about("Rsamtools", "devel"), 66, 38, "failed", "delivered", "ppfpp-pp"),
-      done(about("SummarizedExperiment", "devel", "epoch"), 95, 17, "passed", "undelivered", "pp-ppppp"),
-      done(about("rtracklayer", "devel"), 140, 9, "infrastructure", "delivered", "pp-ll-pp"),
-      done(about("BiocGenerics", "devel"), 171, 0, "dispatch-error", null, "--------", { run_id: null, started_at: null, detail: "the dispatch got no answer and no run appeared" }),
+      done(about("GenomicRanges", "devel"), 12, 24, "passed", "pending", "pppp-ap"),
+      done(about("edgeR", "release"), 41, 31, "passed", "delivered", "ppppppp"),
+      done(about("Rsamtools", "devel"), 66, 38, "failed", "delivered", "ppfp-pp"),
+      done(about("SummarizedExperiment", "devel", "epoch"), 95, 17, "passed", "undelivered", "pp-p-pp"),
+      done(about("rtracklayer", "devel"), 140, 9, "infrastructure", "delivered", "pp-l-pp"),
+      done(about("BiocGenerics", "devel"), 171, 0, "dispatch-error", null, "-------", { run_id: null, started_at: null, detail: "GitHub refused the dispatch: 422 Unexpected inputs" }),
     ];
   }
   const send = (...names) => receive({ type: "delta", now: Date.now(), sections: structuredClone(Object.fromEntries(names.map((n) => [n, s[n]]))) });
@@ -96,8 +98,8 @@ export function run(kind, receive) {
     if (c.state === "waiting") c.state = "queued";
     else if (c.state === "queued") Object.assign(c, { state: "running", started_at: Date.now() });
     else {
-      Object.assign(c, { state: Math.random() < 0.12 ? "failed" : "passed", completed_at: Date.now() });
-      if (c.stage === "source") b.cells.slice(1, 7).forEach((x) => (x.state = "queued"));
+      Object.assign(c, { state: Math.random() >= 0.12 ? "passed" : c.stage === "bioccheck" ? "advice" : "failed", completed_at: Date.now() });
+      if (c.stage === "source") b.cells.slice(1, 6).forEach((x) => (x.state = x.stage === "macos" && b.stream === "devel" ? "none" : "queued"));
     }
     if (b.cells.every((x) => x.completed_at || x.state === "none")) {
       s.inflight = s.inflight.filter((x) => x !== b);

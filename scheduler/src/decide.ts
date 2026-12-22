@@ -45,20 +45,24 @@ export function isNewer(event: RunState, known: RunState | null): boolean {
   return statusRank(event.status) > statusRank(known.status);
 }
 
-export const STAGES = ["source", "linux-x86_64", "linux-arm64", "windows", "macos", "wasm", "bioccheck", "container"] as const;
+export const STAGES = ["source", "linux-x86_64", "linux-arm64", "windows", "macos", "bioccheck", "container"] as const;
 export type Stage = (typeof STAGES)[number];
 
-/** The dashboard column a job of build-package.yml belongs to; null for the workflow's own plumbing. */
-export function stageOf(jobName: string): Stage | "resolve" | null {
-  if (/(^| \/ )resolve$/.test(jobName)) return "resolve";
-  if (/Source pkg/i.test(jobName)) return "source";
-  if (/for Linux/i.test(jobName)) return /arm64/.test(jobName) ? "linux-arm64" : "linux-x86_64";
-  if (/for Windows/i.test(jobName)) return "windows";
-  if (/for macOS/i.test(jobName)) return "macos";
-  if (/for Wasm/i.test(jobName)) return "wasm";
-  if (/Bioconductor Checks/i.test(jobName)) return "bioccheck";
-  if (/bioconductor_docker/i.test(jobName)) return "container";
-  return null;
+/**
+ * The dashboard columns a job of build-package.yml belongs to, by the name prefixes the builder's
+ * README documents; empty for the workflow's own jobs (resolve, summary, push). A skipped matrix job
+ * keeps its unexpanded name ("build / linux-${{ inputs.r }}-${{ matrix.arch }}") and stands for all of
+ * its jobs, as "build" and "docker" do when the whole reusable workflow is skipped.
+ */
+export function stagesOf(jobName: string): Stage[] {
+  if (jobName === "build") return ["source", "linux-x86_64", "linux-arm64", "windows", "macos", "bioccheck"];
+  if (jobName === "docker" || jobName.startsWith("docker / docker-")) return ["container"];
+  if (jobName === "build / source") return ["source"];
+  if (jobName === "build / bioc-checks") return ["bioccheck"];
+  if (jobName.startsWith("build / windows-")) return ["windows"];
+  if (jobName.startsWith("build / macos-")) return ["macos"];
+  if (jobName.startsWith("build / linux-")) return jobName.includes("${{") ? ["linux-x86_64", "linux-arm64"] : [jobName.endsWith("-arm64") ? "linux-arm64" : "linux-x86_64"];
+  return [];
 }
 
 export interface GithubJob {
@@ -126,26 +130,23 @@ const failed = (job: Job) => job.conclusion === "failure" || job.conclusion === 
 export type Verdict = "passed" | "failed" | "infrastructure";
 
 /**
- * A run is an infrastructure failure when something other than the package stopped it and no job
- * failed on the package's account: with a real error present, a retry would only repeat it.
+ * Judge an attempt from its full job list. BiocCheck is advisory: a run in which nothing else failed
+ * has passed. It is an infrastructure failure when something other than the package stopped it and
+ * no job failed on the package's account: with a real error present, a retry would only repeat it.
  */
 export function judgeRun(conclusion: string | null, jobs: Job[]): Verdict {
   if (conclusion === "success") return "passed";
   const failures = latestJobs(jobs).filter(failed);
-  if (failures.some((j) => !j.lost && stageOf(j.name) && stageOf(j.name) !== "resolve")) return "failed";
+  const counted = failures.filter((j) => stagesOf(j.name)[0] !== "bioccheck");
   const stopped = conclusion === "startup_failure" || conclusion === "cancelled" || conclusion === "stale";
+  if (failures.length && !counted.length && !(stopped && failures.some((j) => j.lost))) return "passed";
+  if (counted.some((j) => !j.lost && stagesOf(j.name).length)) return "failed";
   // resolve only looks up a commit that exists, so its failure is never the package's.
-  const lost = failures.some((j) => stageOf(j.name) === "resolve" || (j.lost && stageOf(j.name)));
+  const lost = counted.some((j) => j.name === "resolve" || (j.lost && stagesOf(j.name).length));
   return stopped || lost ? "infrastructure" : "failed";
 }
 
-/** Whether the known jobs can explain how the run ended; if not, ask GitHub before judging. */
-export function jobsExplain(conclusion: string | null, jobs: Job[]): boolean {
-  if (!jobs.length || jobs.some((j) => j.status !== "completed")) return false;
-  return conclusion === "success" || jobs.some(failed);
-}
-
-export type CellState = "waiting" | "queued" | "running" | "passed" | "failed" | "lost" | "none";
+export type CellState = "waiting" | "queued" | "running" | "passed" | "advice" | "failed" | "lost" | "none";
 export interface Cell {
   stage: Stage;
   state: CellState;
@@ -154,7 +155,7 @@ export interface Cell {
   completed_at: number | null;
 }
 
-const CELL_ORDER: CellState[] = ["failed", "lost", "running", "queued", "passed", "none"];
+const CELL_ORDER: CellState[] = ["failed", "advice", "lost", "running", "queued", "passed", "none"];
 const VERDICTS = ["FAIL", "ERROR", "WARNING", "NOTE", "OK"];
 
 function jobCell(job: Job): CellState {
@@ -162,15 +163,16 @@ function jobCell(job: Job): CellState {
   if (statusRank(job.status) === 1) return "running";
   if (job.lost) return "lost";
   if (job.conclusion === "skipped") return "none";
-  return job.conclusion === "success" || job.conclusion === "neutral" ? "passed" : "failed";
+  if (job.conclusion === "success" || job.conclusion === "neutral") return "passed";
+  return stagesOf(job.name)[0] === "bioccheck" ? "advice" : "failed";
 }
 
-/** One cell per stage. Several jobs (R release and devel, two architectures) share one; the worst shows. */
+/** One cell per stage. Several jobs (two architectures) share one; the worst shows. */
 export function stageCells(allJobs: Job[], runDone: boolean): Cell[] {
   const jobs = latestJobs(allJobs);
-  const fannedOut = jobs.some((j) => !["source", "resolve", null].includes(stageOf(j.name)));
+  const fannedOut = jobs.some((j) => stagesOf(j.name).some((s) => s !== "source"));
   return STAGES.map((stage) => {
-    const mine = jobs.filter((j) => stageOf(j.name) === stage);
+    const mine = jobs.filter((j) => stagesOf(j.name).includes(stage));
     if (!mine.length) {
       // A package without compiled code has no arm64 Linux job: known once the other jobs exist.
       const none = runDone || (stage === "linux-arm64" && fannedOut);
