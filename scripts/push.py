@@ -28,8 +28,9 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 AUDIENCE = "https://registry.bioconductor.org"  # whatever $REGISTRY is
-TRIES = 6
-DELAY = 2.0  # seconds before the first retry, doubling: about a minute in all
+TRIES = 10
+DELAY = 2.0  # seconds before the first retry, doubling up to MAX_DELAY: about five minutes in all, since
+MAX_DELAY = 60  # the registry has lost its database for over a minute at a time (bioc-infrastructure#372)
 TIMEOUT = 300  # seconds without progress on one connection
 DEADLINE = 20 * 60  # seconds for the whole push, whatever it is doing then; the job's timeout-minutes is above it
 MAX_ANSWER = 1 << 20  # bytes; a receipt names at most 64 files
@@ -72,7 +73,7 @@ def send(method, url, bearer, body):
 def call(method, url, bearer, body=b""):
     """A request with retries, answered as parsed JSON. bearer() gives the token for each try."""
     for attempt in range(TRIES):
-        time.sleep(DELAY * 2 ** (attempt - 1) if attempt else 0)
+        time.sleep(min(DELAY * 2 ** (attempt - 1), MAX_DELAY) if attempt else 0)
         token = bearer()
         try:
             status, raw = send(method, url, token, body)
@@ -138,7 +139,7 @@ def push(registry, record, directory, bearer=oidc_token):
             return build
         missing = build.get("missing") or []
         if not missing:  # still being finalized
-            time.sleep(DELAY * 2 ** turn)
+            time.sleep(min(DELAY * 2 ** turn, MAX_DELAY))
         for digest in missing:
             if digest not in files:
                 raise Failed(f"the registry asks for {digest}, which the record does not name")
