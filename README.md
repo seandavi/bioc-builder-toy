@@ -1,6 +1,6 @@
-# bioc-builder-toy
+# bioc-package-builder
 
-A toy: build an R package from the `devel` or release branch of a git URL on GitHub Actions, using
+Builds an R package from the `devel` or release branch of a git URL on GitHub Actions, using
 [r-universe](https://github.com/r-universe-org/actions)'s container image and copies of its actions
 to install dependencies, build and check, without a universe or r-universe's deploy step.
 
@@ -167,7 +167,7 @@ just runs; just fetch <run-id>
 
 Dispatching needs write access to the repository. Otherwise fork it, enable the fork's
 workflows in its Actions tab, and point `gh` at the fork with
-`gh repo set-default <you>/bioc-builder-toy`. The registry refuses a fork's builds, so set its
+`gh repo set-default <you>/bioc-package-builder`. The registry refuses a fork's builds, so set its
 repository variable `REGISTRY_PUSH` to `off`.
 
 [`just`](https://github.com/casey/just) is optional: each recipe is one `gh` command, e.g.

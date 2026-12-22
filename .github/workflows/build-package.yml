@@ -148,7 +148,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           R: ${{ needs.resolve.outputs.r }}
           CONTEXT: >-
-            {"builder": {"id": "bioc-builder-toy", "trust": "report",
+            {"builder": {"id": "bioc-package-builder", "trust": "report",
                          "gh_repo": ${{ toJSON(github.repository) }}, "workflow_ref": ${{ toJSON(github.workflow_ref) }},
                          "run_id": ${{ github.run_id }}, "run_attempt": ${{ github.run_attempt }},
                          "run_url": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",

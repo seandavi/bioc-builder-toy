@@ -86,7 +86,7 @@ function setClock(el) {
 
 const packageUrl = (p, stream) => `https://bioconductor.org/packages/${stream}/${encodeURIComponent(p)}/`;
 const commitUrl = (p, sha) => `https://code.bioconductor.org/browse/${encodeURIComponent(p)}/commit/${encodeURIComponent(sha)}`;
-const runUrl = (r) => `https://github.com/seandavi/bioc-builder-toy/actions/runs/${Number(r.run_id)}`;
+const runUrl = (r) => `https://github.com/seandavi/bioc-package-builder/actions/runs/${Number(r.run_id)}`;
 
 const packageLink = (r) => h("a", { class: "package", href: packageUrl(r.package, r.stream), "data-key": `p-${r.id}` }, r.package);
 const commitLink = (r) => h("a", { class: "sha", href: commitUrl(r.package, r.sha), "data-key": `c-${r.id}`, "aria-label": `commit ${r.sha.slice(0, 8)}` }, r.sha.slice(0, 8));
