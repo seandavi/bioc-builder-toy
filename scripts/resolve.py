@@ -3,8 +3,9 @@
 
 Usage: resolve.py, with the inputs in the environment: REPOSITORY, REF, BRANCH, SUBDIR, UNIVERSE.
 
-Writes step outputs to $GITHUB_OUTPUT: the exact commit, the package's name and version from that
-commit's DESCRIPTION, and what its Bioconductor branch decides (BRANCHES). The later jobs and the
+Writes step outputs to $GITHUB_OUTPUT: the exact commit, whether it is its branch's head now, the
+package's name and version from that commit's DESCRIPTION, and what its Bioconductor branch decides
+(BRANCHES). A commit that is not on the branch it is said to be on is refused. The later jobs and the
 record take these from here, never from a job that ran package code. DESCRIPTION is read as text out
 of git; nothing is checked out or run. Every value is validated, so it is safe in a file name.
 """
@@ -49,29 +50,47 @@ def valid(what, pattern, value):
 
 
 def git(*args, cwd=None):
-    """git's output, or None when it fails."""
-    done = subprocess.run(["git", *args], cwd=cwd, stdout=subprocess.PIPE, timeout=600,
-                          env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    """git's output, or None when it fails or takes too long."""
+    try:
+        done = subprocess.run(["git", *args], cwd=cwd, stdout=subprocess.PIPE, timeout=600,
+                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except subprocess.TimeoutExpired:
+        return None
     return done.stdout.decode("latin-1") if done.returncode == 0 else None
 
 
+def history(url, head):
+    """Every commit that head, a branch's, has behind it, and itself."""
+    with tempfile.TemporaryDirectory() as repo:
+        git("init", "-q", "--bare", repo)
+        # commits alone, from a server that can filter; git.bioconductor.org sends the files too
+        fetched = git("fetch", "-q", "--no-tags", "--filter=tree:0", url, head, cwd=repo)
+        commits = None if fetched is None else git("rev-list", head, cwd=repo)
+    if commits is None:
+        raise Refused(f"cannot read the history of {head} from {url}")
+    return set(commits.split())
+
+
 def target(url, ref, branch):
-    """(commit, branch) for a ref. A full sha is a commit, even if a branch has that name."""
+    """(commit, branch, whether it is the branch's head) for a ref. A full sha is a commit, even if a
+    branch has that name."""
     is_sha = SHA.fullmatch(ref)
     branch = branch if is_sha else ref
     if branch not in BRANCHES:
         raise Refused(f"branch {branch!r} has no R version here: pass one of {', '.join(BRANCHES)}"
                       + (" as input `branch`, the branch the commit is on" if is_sha else " or a full commit sha"))
-    if is_sha:
-        return ref, branch
     # ls-remote matches the end of a ref's name, so look for the exact one
-    listed = git("ls-remote", url, f"refs/heads/{ref}")
+    listed = git("ls-remote", url, f"refs/heads/{branch}")
     if listed is None:
         raise Refused(f"cannot read {url}")
     heads = dict(reversed(line.split("\t")) for line in listed.splitlines())
-    if f"refs/heads/{ref}" not in heads:
-        raise Refused(f"{url} has no branch {ref}")
-    return heads[f"refs/heads/{ref}"], branch
+    if f"refs/heads/{branch}" not in heads:
+        raise Refused(f"{url} has no branch {branch}")
+    head = heads[f"refs/heads/{branch}"]
+    sha = ref if is_sha else head
+    if sha != head and sha not in history(url, valid("commit", SHA, head)):
+        raise Refused(f"commit {sha} is not on branch {branch} of {url}")
+    return sha, branch, sha == head
 
 
 def fields(description):
@@ -116,10 +135,11 @@ def resolve(url, ref, branch="", subdir="", universe=""):
     valid("subdir", SUBDIR, subdir)
     if universe:
         valid("universe", UNIVERSE, universe)
-    sha, branch = target(url, ref, branch)
+    sha, branch, is_head = target(url, ref, branch)
     valid("commit", SHA, sha)
     chosen = BRANCHES[branch]
-    return {"sha": sha, "branch": branch, **chosen, "universe": universe or chosen["universe"], **package(url, sha, subdir)}
+    return {"sha": sha, "branch": branch, "branch_head": "true" if is_head else "false", **chosen,
+            "universe": universe or chosen["universe"], **package(url, sha, subdir)}
 
 
 if __name__ == "__main__":

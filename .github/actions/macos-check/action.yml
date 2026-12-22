@@ -41,6 +41,7 @@ runs:
       env:
         SOURCEPKG: ${{inputs.sourcepkg}} # Local change: through env
       run: |
+        SOURCEPKG=${SOURCEPKG##*/} # Local change: it is in a directory, the binary is not
         BINARYPKG="${SOURCEPKG%tar.gz}tgz"
         PKGNAME=$(echo $SOURCEPKG | cut -d '_' -f1)
         if [ -f "${BINARYPKG}" ]; then

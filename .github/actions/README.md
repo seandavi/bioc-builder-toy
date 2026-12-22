@@ -9,7 +9,11 @@ calls other actions by tag. Our changes, each marked `Local change` in the file:
 
 - no `actions/cache` steps (`macos-prep`, `windows-prep`);
 - every action they call is pinned by commit;
-- the source package is downloaded by artifact id (`source-artifact`), not by name;
+- the `*-prep` actions do not download the source package. `get-source`, which is ours, does, to
+  `source-package/`, so `macos-check`, `windows-check` and `bioc-check` allow for that directory;
+- downloads of a fixed version are checked against a sha256 by `download.sh`, also ours, and `rustup` is
+  a fixed version; the branches for R versions we do not build on are gone;
+- `_R_INSTALL_TIME_PATCHES_` is not set (`windows-prep`): it applied patches from a plain http URL;
 - file names reach the shell as environment variables, not pasted into the script.
 
 To see them all: `diff -r <upstream checkout> .github/actions`. To update, copy the new versions

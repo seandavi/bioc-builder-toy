@@ -1,9 +1,6 @@
 name: 'Prepare MacOS system'
 description: 'Prepare system for building R packages'
 inputs:
-  source-artifact: # Local change
-    description: 'ID of the artifact with the source package'
-    required: true
   version:
     description: 'Version of R'
     required: true
@@ -64,7 +61,12 @@ runs:
         rustarch=$(uname -m | sed 's/arm64/aarch64/')
         mkdir -p $HOME/.cargo/bin
         rm -f $HOME/.cargo/bin/rustup
-        curl --retry 3 -sSfL "https://static.rust-lang.org/rustup/dist/${rustarch}-apple-darwin/rustup-init" -o $HOME/.cargo/bin/rustup
+        # Local change: one version, checked, as is every other download here
+        case $rustarch in
+          aarch64) rustup=217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8 ;;
+          x86_64) rustup=f97e49b1b02ec47930267463c8f1167971e1cef8b664ef98eabb891cdd420d40 ;;
+        esac
+        "$GITHUB_ACTION_PATH/../download.sh" "https://static.rust-lang.org/rustup/archive/1.29.4/${rustarch}-apple-darwin/rustup-init" $rustup $HOME/.cargo/bin/rustup
         chmod +x $HOME/.cargo/bin/rustup
         for proxy in cargo cargo-clippy cargo-fmt cargo-miri clippy-driver rls rust-analyzer rust-gdb rust-gdbgui rust-lldb rustc rustdoc rustfmt; do
           ln -sf rustup $HOME/.cargo/bin/$proxy
@@ -80,7 +82,7 @@ runs:
         else
           echo "::group::Installing XQuartz"
           echo "Downloading XQuartz..."
-          curl --retry 3 --fail-with-body -LO https://github.com/XQuartz/XQuartz/releases/download/XQuartz-2.8.5/XQuartz-2.8.5.pkg
+          "$GITHUB_ACTION_PATH/../download.sh" https://github.com/XQuartz/XQuartz/releases/download/XQuartz-2.8.5/XQuartz-2.8.5.pkg e89538a134738dfa71d5b80f8e4658cb812e0803115a760629380b851b608782 XQuartz-2.8.5.pkg
           sudo installer -pkg "XQuartz-2.8.5.pkg" -target /
           rm -f XQuartz-2.8.5.pkg
           echo "Done installing XQuartz!"
@@ -96,7 +98,7 @@ runs:
         else
           echo "::group::Installing Fortran"
           echo "Downloading Fortran..."
-          curl --retry 3 --fail-with-body -sSL $installer -o gfortran.pkg
+          "$GITHUB_ACTION_PATH/../download.sh" $installer ec462d465f093eeee0623d2b5d327bd1038313b985034b766462957e36d7aadd gfortran.pkg
           sudo installer -pkg "gfortran.pkg" -target /
           rm -f gfortran.pkg
           echo "Done installing Fortran!"
@@ -112,12 +114,8 @@ runs:
         CRANPATH="/opt/R/$ARCH"
         if [ -f "$CRANPATH/bin/pkg-config" ]; then
           echo "$CRANPATH/bin/pkg-config exists, skipping download"
-        elif [ "${{inputs.version}}" = "oldrel" ]; then
-          curl --retry 3 --fail-with-body -sSL https://github.com/r-universe-org/macos-libs/releases/download/2025-03-02/cranlibs-everything.tar.xz -o libs.tar.xz
-          sudo tar -xf libs.tar.xz -C / opt
-          rm -f libs.tar.xz
         else
-          curl --retry 3 --fail-with-body -sSL https://github.com/r-universe-org/macos-libs/releases/download/2026-07-21/cranlibs-everything.tar.xz -o libs.tar.xz
+          "$GITHUB_ACTION_PATH/../download.sh" https://github.com/r-universe-org/macos-libs/releases/download/2026-07-21/cranlibs-everything.tar.xz 13636f5c14458015709f13b868dffb0ad100c1529c213a17d69670281e3c33a7 libs.tar.xz
           sudo tar -xf libs.tar.xz -C / opt
           rm -f libs.tar.xz
         fi
@@ -140,7 +138,7 @@ runs:
         else
           echo "::group::Installing Quarto"
           pkgfile="quarto-1.9.36-macos.pkg"
-          curl --retry 3 --fail-with-body -OL https://github.com/quarto-dev/quarto-cli/releases/download/v1.9.36/$pkgfile
+          "$GITHUB_ACTION_PATH/../download.sh" https://github.com/quarto-dev/quarto-cli/releases/download/v1.9.36/$pkgfile 2a82ae4ab653c9fe7331582abc319bd39b456fef86e240944ea2f5ffa453ed0b $pkgfile
           sudo installer -pkg $pkgfile -target /
           rm -f $pkgfile
           echo "::endgroup::"
@@ -153,7 +151,11 @@ runs:
         else
           echo "::group::Installing Pandoc"
           pkgfile="pandoc-3.9.0.2-$ARCH-macOS.pkg"
-          curl --retry 3 --fail-with-body -OL https://github.com/jgm/pandoc/releases/download/3.9.0.2/$pkgfile
+          case $ARCH in
+            arm64) sha256=bd3875f42a64878e57eb0430a5ba13429c5b3312934e369feb4932168f8bb0d5 ;;
+            x86_64) sha256=242527e60574d7998ff7861539023b1eb8f5d2af34fbf6a84029b5935775d1d9 ;;
+          esac
+          "$GITHUB_ACTION_PATH/../download.sh" https://github.com/jgm/pandoc/releases/download/3.9.0.2/$pkgfile $sha256 $pkgfile
           sudo installer -pkg $pkgfile -target /
           rm -f $pkgfile
           cp -f $(readlink -f /usr/local/bin/pandoc) /opt/R/$ARCH/bin/  #Copy to cache
@@ -164,7 +166,7 @@ runs:
       shell: bash
       run: |
         echo "::group::Installing JAGS"
-        curl --retry 3 --fail-with-body -LO https://github.com/r-universe-org/actions/releases/download/JAGS-5/JAGS-5.0.2-vecLib-single-universal.pkg
+        "$GITHUB_ACTION_PATH/../download.sh" https://github.com/r-universe-org/actions/releases/download/JAGS-5/JAGS-5.0.2-vecLib-single-universal.pkg a97f9811d57bb354d97a883a980cc902f7a48a5993edd6e86f9a865cd71e96df JAGS-5.0.2-vecLib-single-universal.pkg
         sudo installer -pkg JAGS-5.0.2-vecLib-single-universal.pkg -target /
         rm -f JAGS-5.0.2-vecLib-single-universal.pkg
         echo "Done installing JAGS!"
@@ -180,10 +182,12 @@ runs:
           echo "::group::Installing GO"
           if [ "$ARCH" = "arm64" ]; then
           installgo="go1.26.1.darwin-arm64.pkg"
+          sha256=04095714d4956c93cbfc481a9a0c931c42edc8805a9f8952179aa171e487295e
           else
           installgo="go1.26.1.darwin-amd64.pkg"
+          sha256=5142ad2340eb66868ac62d016d7d05addb0faefee6306023db98ebf5c7235466
           fi
-          curl --retry 3 --fail-with-body -LOSs https://go.dev/dl/$installgo
+          "$GITHUB_ACTION_PATH/../download.sh" https://go.dev/dl/$installgo $sha256 $installgo
           sudo installer -pkg $installgo -target /
           rm -f $installgo
           echo "Done installing GO!"
@@ -192,9 +196,4 @@ runs:
         echo "/usr/local/go/bin" >> $GITHUB_PATH
       if: inputs.golang
 
-    - name: Get source package
-      # Local change: pinned, and by id: a name can be taken over by another job of the run
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      with:
-        artifact-ids: ${{inputs.source-artifact}}
-        path: .
+    # Local change: the source package is not downloaded here but by get-source

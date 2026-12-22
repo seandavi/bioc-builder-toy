@@ -31,9 +31,7 @@ map a job to a platform by that prefix. A skipped matrix job keeps its unexpande
 on macOS; the docker jobs always run both. Verdicts are `OK`, `NOTE`, `WARNING`, `ERROR`,
 `FAILURE` or `FAIL`: a job can end green with a `WARNING`.
 
-The docker binaries are what Bioconductor's container-binaries repository serves. Each docker job
-also tries loading the run's own r-universe-style Linux binary in that image and reports the result
-in the run summary.
+The docker binaries are what Bioconductor's container-binaries repository serves.
 
 ## Versions
 
@@ -43,8 +41,10 @@ in the run summary.
 | `devel` | devel (4.7) | `base-image`, devel | `bioc.r-universe.dev` |
 
 This table is `BRANCHES` in `scripts/resolve.py`. Any other branch, or a sha without the input
-`branch`, fails in `resolve`: a new release needs its R version and images chosen by hand. A run in
-which a job used another R line than the table's has no record.
+`branch`, fails in `resolve`: a new release needs its R version and images chosen by hand. So does a
+sha that is not on that branch in the given repository. The record's `source.branch_head` says whether
+the commit was the branch's head when the run started. A run in which a job used another R line than
+the table's has no record.
 
 There is no macOS job for devel: neither CRAN nor r-universe has package binaries for R-devel on
 macOS.
@@ -54,11 +54,22 @@ macOS.
 - `ghcr.io/r-universe-org/base-image` is pinned by digest in `scripts/resolve.py`, so R on Linux
   changes only when someone changes it there. To update, take the
   new digest from `docker buildx imagetools inspect ghcr.io/r-universe-org/base-image:devel`.
-- `bioconductor_docker` is resolved from its tag to per-arch digests when the run starts. If its
-  Ubuntu release is not the one in the table, the docker job fails.
-- R on Windows comes from r-universe's `setup-r` action: a fixed release, but the current daily
-  build for devel.
-- Dependencies are whatever the repositories serve at that moment.
+- `bioconductor_docker` is resolved from its tag to per-arch digests when the run starts, and `resolve`
+  fails unless it gets both. If its Ubuntu release is not the one in the table, the docker job fails.
+- Release R for Windows and macOS, and the tools the Windows and macOS jobs download (Rtools for
+  arm64, rustup, XQuartz, gfortran, the CRAN libraries, Pandoc, JAGS, Go, and Quarto on macOS), are
+  fixed versions whose sha256 is checked (`.github/actions/download.sh`).
+
+What can still differ between two runs of the same commit:
+
+- the dependencies, from r-universe, CRAN and Bioconductor, BiocCheck among them, and `pak`, which the
+  source job uses to look up system packages;
+- the system packages `apt-get` installs;
+- R-devel on Windows: the current daily build;
+- Quarto on Windows (Chocolatey's current version), TinyTeX, and the latest Python 3.13;
+- the Rust toolchain, when a package has `rustup` fetch one;
+- what GitHub's runner images have installed, Rtools for x86_64 and Xcode among them;
+- the `bioconductor_docker` tag, though the record names the digests used.
 
 The record names the image each job ran in and each job's full R version.
 
@@ -90,11 +101,14 @@ which [rewrites the package](https://seandavi.github.io/bioc-infrastructure/r-un
 Every run, failed ones included, ends with `record.json` (artifact `record`): build record v2
 ([bioc-infrastructure#288](https://github.com/seandavi/bioc-infrastructure/issues/288)). It names
 the commit built, every job with its config, R version, image and verdict, and every package file
-with its artifact, the artifact's id and the file's sha256. `scripts/record.py` writes it.
+with its artifact, the artifact's id and the file's sha256. Each binary also names the source package
+its job was given, by artifact id and sha256. `scripts/record.py` writes it.
 
 The record is of one attempt. After "re-run failed jobs", jobs that did not run again are still
 listed, as `"inherited": true` with the `attempt` they ran in, and so are their files. A job that ran
-again and made nothing has no file, whatever its earlier attempt left in the run.
+again and made nothing has no file, whatever its earlier attempt left in the run. If the source
+package was built again and an inherited binary is from the earlier one, `summary` refuses the run:
+start a new one.
 
 Only a source job that failed makes a `failed:source` record. When an artifact cannot be downloaded,
 or is not what its job should have made, `summary` fails and there is no record.
@@ -103,22 +117,23 @@ The `push` job then sends the record and those files to the registry
 ([ADR 0021](https://seandavi.github.io/bioc-infrastructure/adr/0021-builders-push-finished-builds-the-registry-only-listens.html))
 with `scripts/push.py`. It identifies itself with the run's GitHub OIDC token, so there is no secret
 to store. Once the registry has every file it answers with a receipt, kept as artifact `receipt`.
-Stored does not mean published: the registry decides that separately. A refusal, a receipt for
-another build, or a file that no longer matches the record fails the job with the reason.
+Stored does not mean published: the registry decides that separately. Without a receipt the job, and so
+the run, fails with the reason: a refusal, an answer about another build, a file that no longer matches
+the record, or no success within 20 minutes.
 
 - To push again, re-run the `summary` job, not `push`: a token can push only its own attempt, and
   `summary` writes the new attempt's record.
 - The registry accepts builds from this workflow on `main` only.
 - Only runs of `main` push. The job uses the environment `registry-push`, which is limited to `main`
   and which the registry requires in the token. No other job may use it.
-- Repository variable `REGISTRY_PUSH`: unset, a registry without the endpoint is reported and the
-  run still passes; `required` makes that an error (set it once the endpoint is live); `off` never
-  pushes. `REGISTRY` overrides the registry's URL.
+- The repository variable `REGISTRY_PUSH` set to `off` turns pushing off, for a fork. Any other value,
+  or none, changes nothing. `REGISTRY` overrides the registry's URL.
 
 ## Trust
 
 A package's code runs in `build / *` and `docker / *`, and is assumed to control everything in those
-jobs: the files, the artifacts they upload under any name, and what they report. So:
+jobs: the files, the artifacts they upload under any name, and what they report. The property we keep
+is that **one package cannot affect another package's build**. So:
 
 - Those jobs have a read-only token and cannot request an OIDC token. Only `push` can. The registry
   takes that token as the proof of where a build came from; there is no separate attestation.
@@ -128,11 +143,17 @@ jobs: the files, the artifacts they upload under any name, and what they report.
 - `summary` finds each job's artifact by the id in that job's step list, as GitHub's API reports it,
   and checks its name, time and digest. It copies one file of one exact name out of the zip, without
   unpacking the rest. A link, a path that leads outside, or a second package file refuses the artifact.
+- The source job's outputs, an artifact id and a sha256, say what the source package is. Every other job
+  takes that one file, checked, to a directory of its own (`.github/actions/get-source`), and nothing
+  else the source job uploaded. `summary` checks that the file it reads is that one, and that every job
+  was given it.
 - `push` gets those copies (artifact `delivery`, kept a day), not the package jobs' artifacts.
 - No job restores or saves a cache, since a package could change what a later build restores.
 
-What this cannot check: **a verdict is the package job's own claim**. Package code could make its job
-report `OK`. The same goes for the exact R version within its line, and for what is inside a binary.
+What this does not check: **a verdict is the package job's own claim**, as it is on r-universe. Package
+code could make its job report `OK`. The same goes for the exact R version within its line, for what is
+inside a binary, and for a job's word on which source package it was given. That can misreport only the
+package itself.
 
 ## Use
 
@@ -151,8 +172,8 @@ repository variable `REGISTRY_PUSH` to `off`.
 
 [`just`](https://github.com/casey/just) is optional: each recipe is one `gh` command, e.g.
 `gh workflow run build-package.yml -f repository=<url> -f ref=<branch|sha>`. The workflow
-also takes `subdir`, `skip`, `universe`, `branch` (the upstream branch, required when `ref` is a
-sha) and `run_id` (shown in the run name). The URL must be `https`.
+also takes `subdir`, `skip`, `universe`, `branch` (the branch the commit is on, required when `ref` is
+a sha) and `run_id` (shown in the run name). The URL must be `https`.
 
 `skip` takes any of `linux`, `windows`, `macos` and `docker`. To take dependencies from another
 r-universe, add `-f universe=<name>`.

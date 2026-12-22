@@ -49,8 +49,18 @@ with tempfile.TemporaryDirectory() as tmp:
     r = resolve.resolve(repo, "devel")
     assert (r["sha"], r["package"], r["version"], r["ostype"], r["compiled"]) == (compiled, "demo", "1.2.4", "unix", "yes")
     assert (r["r"], r["r_line"], r["universe"], r["sourcepkg"]) == ("devel", "4.7", "bioc", "demo_1.2.4.tar.gz")
+    assert r["branch_head"] == "true"
+    git("branch", "RELEASE_3_24", plain)
     r = resolve.resolve(repo, plain, "RELEASE_3_24")
     assert (r["sha"], r["version"], r["compiled"], r["r"], r["branch"]) == (plain, "1.2.3", "", "release", "RELEASE_3_24")
+    assert r["branch_head"] == "true"
+
+    # a sha must be on the branch it comes with: its head, or behind it
+    r = resolve.resolve(repo, plain, "devel")
+    assert (r["sha"], r["branch"], r["branch_head"]) == (plain, "devel", "false")
+    refused(f"commit {compiled} is not on branch RELEASE_3_24", repo, compiled, "RELEASE_3_24")
+    git("update-ref", "-d", "refs/heads/RELEASE_3_24")
+    refused("no branch RELEASE_3_24", repo, plain, "RELEASE_3_24")
     assert resolve.resolve(repo, "devel", subdir="sub", universe="mine")["package"] == "sub"
     assert resolve.resolve(repo, "devel", universe="mine")["universe"] == "mine"
 
@@ -65,7 +75,8 @@ with tempfile.TemporaryDirectory() as tmp:
     refused("has no R version here", repo, "RELEASE_3_25")
     refused("has no R version here", repo, plain)
     refused("has no R version here", repo, plain, "RELEASE_9_99")
-    refused("cannot fetch", repo, "0" * 40, "devel")
+    refused("is not on branch", repo, "0" * 40, "devel")
+    refused("cannot read", f"{tmp}/gone", plain, "devel")
     refused("no DESCRIPTION", repo, "devel", subdir="src")
     for subdir in ("../x", "a/../../x", "/etc", "-x", "a//b", "a\nb", "a b", "$(id)"):
         refused("subdir", repo, "devel", subdir=subdir)
@@ -89,6 +100,21 @@ with tempfile.TemporaryDirectory() as tmp:
         f"git_last_commit: {sha[:7]}\ngit_last_commit_date: {day}\n\nOther: record\ngit_url: kept\n")
     wrong = subprocess.run([HERE / "source_checkout.sh", repo, "devel", "devel", f"{tmp}/out2"])
     assert wrong.returncode, "only the exact commit is checked out"
+    # a file of the package that has the name of a temporary file stays; the mode does too
+    sha = commit("Package: demo\nVersion: 1.0\n", **{"DESCRIPTION.new": "mine"})
+    subprocess.run([HERE / "source_checkout.sh", repo, sha, "", f"{tmp}/out3"], check=True)
+    assert Path(tmp, "out3", "DESCRIPTION.new").read_text() == "mine"
+    assert not subprocess.run(["git", "diff", "--quiet", "--", "DESCRIPTION.new"], cwd=f"{tmp}/out3").returncode
+    assert Path(tmp, "out3", "DESCRIPTION").stat().st_mode == Path(tmp, "out3", "DESCRIPTION.new").stat().st_mode
+    # a DESCRIPTION that is a link, or behind one, is not written through
+    Path(tmp, "victim").write_text("Package: demo\nVersion: 1.0\n")
+    linked = commit(Path(tmp, "victim"))
+    Path(repo, "elsewhere").symlink_to("sub")
+    behind = commit("Package: demo\nVersion: 1.0\n")
+    for out, sha, subdir in (("out4", linked, ""), ("out5", behind, "elsewhere")):
+        done = subprocess.run([HERE / "source_checkout.sh", repo, sha, "devel", f"{tmp}/{out}", subdir], capture_output=True, text=True)
+        assert done.returncode and "is not a regular file" in done.stdout, done
+    assert Path(tmp, "victim").read_text() == "Package: demo\nVersion: 1.0\n"
 
 resolve.URL = URL
 for good in ("https://git.bioconductor.org/packages/BiocBaseUtils", "https://github.com/you/pkg.git"):

@@ -1,11 +1,13 @@
-"""python3 scripts/test_record.py: record.py on synthetic runs: a good build, a failed one, a
-re-run, and artifacts and jobs that lie."""
+"""python3 scripts/test_record.py: record.py and take_source.py on synthetic runs: a good build, a
+failed one, a re-run, and artifacts and jobs that lie."""
 import copy
 import hashlib
 import io
 import json
 import os
 import stat
+import subprocess
+import sys
 import tempfile
 import zipfile
 from pathlib import Path
@@ -13,19 +15,25 @@ from pathlib import Path
 import record as script
 from record import Rejected, record
 
+sha = lambda b: hashlib.sha256(b).hexdigest()
 BASE, DOCKER = "base@sha256:b", {"x86_64": "bioc@sha256:x", "arm64": "bioc@sha256:a"}
 CTX = {
     "builder": {"gh_repo": "o/toy", "run_id": 7, "run_attempt": 1}, "repository": "https://x.org/demo", "ref": "devel", "subdir": "",
     "resolved": {"sha": "a" * 40, "branch": "devel", "package": "demo", "version": "1.2.3", "r": "devel", "r_line": "4.7",
-                 "image": BASE, "distro": "resolute", "universe": "bioc", "images": json.dumps(DOCKER)},
+                 "image": BASE, "distro": "resolute", "universe": "bioc", "images": json.dumps(DOCKER), "branch_head": "true"},
+    "source": {"artifact": "10", "sha256": sha(b"source")},
 }
+NO_SOURCE = {**CTX, "source": {"artifact": "", "sha256": None}}
 SOURCE, WINDOWS = "demo_1.2.3.tar.gz", "demo_1.2.3.zip"
 LINUX, ARM = "demo_1.2.3_R_x86_64-pc-linux-gnu.tar.gz", "demo_1.2.3_R_aarch64-unknown-linux-gnu.tar.gz"
 at = lambda hour, minute=0: f"2026-12-21T{hour:02}:{minute:02}:00Z"
 
 
-def job(id, name, conclude=None, conclusion="success", hour=1):
-    steps = [{"name": "Set up job"}, *([{"name": f"Conclude: {conclude}"}] if conclude else [])]
+def job(id, name, conclude=None, conclusion="success", hour=1, given=("10", b"source")):
+    """A job whose "Source" step names `given`, as every job's but the first few does."""
+    consumer = given and "/" in name and "source" not in name
+    steps = [{"name": "Set up job"}, *([{"name": f"Source: {given[0]}: {sha(given[1])}"}] if consumer else []),
+             *([{"name": f"Conclude: {conclude}"}] if conclude else [])]
     return {"id": id, "name": name, "conclusion": conclusion, "steps": steps, "started_at": at(hour), "completed_at": at(hour, 30)}
 
 
@@ -98,26 +106,39 @@ assert checks["verdict"] == "ERROR" and checks["artifact"]["id"] == 13 and check
 assert [j["image"] for j in r["jobs"]] == [None, BASE, BASE, DOCKER["arm64"], None, BASE]
 assert staged == {f"package-source/{SOURCE}": b"source", f"package-linux-devel-x86_64/{LINUX}": b"linux",
                   f"package-docker-devel-arm64/{ARM}": b"docker"}
-sha = lambda b: hashlib.sha256(b).hexdigest()
 assert r["tarball"] == {"file": SOURCE, "sha256": sha(b"source"), "size_bytes": 6, "artifact": "package-source",
                         "artifact_id": 10, "attempt": 1, "inherited": False}
 assert [(b["config"], b["os"], b["arch"], b["distro"], b["image"], b["check"], b["job_id"], b["sha256"]) for b in r["binaries"]] == [
     ("linux-devel-x86_64", "linux", "x86_64", "resolute", BASE, "NOTE", 3, sha(b"linux")),
     ("docker-devel-arm64", "linux", "arm64", "resolute", DOCKER["arm64"], "OK", 4, sha(b"docker"))]
-assert all(b["source_sha256"] == sha(b"source") for b in r["binaries"])
+assert all((b["source_artifact_id"], b["source_sha256"]) == (10, sha(b"source")) for b in r["binaries"])
+assert r["source"]["branch_head"] is True
 assert source["artifact"]["file"] == SOURCE and linux["artifact"]["sha256"] == sha(b"linux")
 
 # a failed source job makes a failed build's record; anything else without a source package makes none
 failed = job(2, "build / source", "source: 4.7.0: ERROR: 10", "failure")
-r, staged = run([JOBS[0], failed], {10: artifact(10, "package-source", {"build.log": b"x"})})
+r, staged = run([JOBS[0], failed], {10: artifact(10, "package-source", {"build.log": b"x"})}, NO_SOURCE)
 assert (r["status"], r["tarball"], r["package"], staged) == ("failed:source", None, "demo", {})
-assert run([JOBS[0], job(2, "build / source", None, "failure")])[0]["status"] == "failed:source", "a lost runner"
-unresolved = {**CTX, "resolved": {}}
+assert run([JOBS[0], job(2, "build / source", None, "failure")], ctx=NO_SOURCE)[0]["status"] == "failed:source", "a lost runner"
+unresolved = {**NO_SOURCE, "resolved": {}}
 r, _ = run([job(1, "resolve", None, "failure")], ctx=unresolved)
-assert (r["status"], r["source"]["commit"], r["package"]) == ("failed:resolve", None, None)
-rejected("no source package", change={10: artifact(10, "package-source", {"build.log": b""})})
-rejected("no source package", jobs=[JOBS[0]])
-rejected("no source package", jobs=[JOBS[0], job(2, "build / source", "source: 4.7.0: OK: ", "failure")])
+assert (r["status"], r["source"]["commit"], r["source"]["branch_head"], r["package"]) == ("failed:resolve", None, None, None)
+rejected("no source package", jobs=JOBS[:2], change={10: artifact(10, "package-source", {"build.log": b""})}, ctx=NO_SOURCE)
+rejected("no source package", jobs=[JOBS[0]], ctx=NO_SOURCE)
+rejected("no source package", jobs=[JOBS[0], job(2, "build / source", "source: 4.7.0: OK: ", "failure")], ctx=NO_SOURCE)
+
+# one source: what the source job's outputs say, what its artifact holds and what each job was given
+rejected("but its artifact holds", jobs=JOBS[:2], change={10: artifact(10, "package-source", {SOURCE: b"other"})})
+rejected("but its artifact holds", jobs=JOBS[:2], change={10: artifact(10, "package-source", {"build.log": b""})})
+rejected("but its artifact holds", jobs=JOBS[:2], ctx=NO_SOURCE)
+for other in (("10", b"other"), ("9", b"source")):
+    rejected("was given source artifact", change={3: job(3, "build / linux-devel-x86_64", "linux-devel-x86_64: 4.7.0: OK: 11", given=other)})
+rejected("does not say which source", change={3: job(3, "build / linux-devel-x86_64", "linux-devel-x86_64: 4.7.0: OK: 11", given=None)})
+odd = job(3, "build / linux-devel-x86_64", "linux-devel-x86_64: 4.7.0: OK: 11")
+rejected("cannot read", change={3: {**odd, "steps": [*odd["steps"], odd["steps"][1]]}})
+rejected("cannot read", change={3: {**odd, "steps": [{"name": "Source: 10: "}, odd["steps"][2]]}})
+lost = job(3, "build / linux-devel-x86_64", None, "failure", given=None)  # a runner lost before it got the source
+assert len(run(change={3: lost})[0]["binaries"]) == 1
 
 # a re-run of failed jobs: attempt 2 lists the others again under new ids, with their own times
 again = [{**copy.deepcopy(j), "id": j["id"] + 100} for j in JOBS]
@@ -136,6 +157,12 @@ r, staged = run(again, new, second, [JOBS])
 assert "linux-devel-x86_64" not in [b["config"] for b in r["binaries"]] and f"package-linux-devel-x86_64/{LINUX}" not in staged
 again[2] = job(103, "build / linux-devel-x86_64", "linux-devel-x86_64: 4.7.0: OK: 11", hour=3)
 rejected("not made while the job ran", jobs=again, change=new, ctx=second, before=[JOBS])
+# the source ran again too: a binary of the first attempt was built from another source package
+fresh = [{**copy.deepcopy(j), "id": j["id"] + 100} for j in JOBS]
+fresh[1] = job(102, "build / source", "source: 4.7.0: OK: 20", hour=3)
+resourced = {**second, "source": {"artifact": "20", "sha256": sha(b"source 2")}}
+new = {20: artifact(20, "package-source", {SOURCE: b"source 2"}, hour=3)}
+rejected("was given source artifact 10", jobs=fresh, change=new, ctx=resourced, before=[JOBS])
 
 # artifacts that are not what their job should have made
 bad = lambda files: {11: artifact(11, "package-linux-devel-x86_64", files)}
@@ -161,6 +188,22 @@ rejected("cannot read", change=says("linux-devel-x86_64: 4.7.0: OK: 11: OK: 12")
 rejected("cannot read", change=says("linux-devel-x86_64: 4.7.0: PERFECT: 11"))
 rejected("ran R 4.6.2, not 4.7", change=says("linux-devel-x86_64: 4.6.2: OK: 11"))
 rejected("the same name", jobs=[*JOBS, JOBS[1]])  # two sources
+
+# take_source.py, what the other jobs get the source package with: that file alone, or an error
+for files, digest, why in (({SOURCE: b"source", "build.log": b"x", "scripts/record.py": b"evil"}, sha(b"source"), None),
+                           ({SOURCE: b"other"}, sha(b"source"), "has sha256"), ({SOURCE: b"source"}, "", "has sha256"),
+                           ({"build.log": b"x"}, sha(b"source"), "has sha256 None"), ({SOURCE: b"source", LINUX: b"x"}, sha(b"source"), "not just"),
+                           (None, sha(b"source"), "0 artifacts")):
+    with tempfile.TemporaryDirectory() as tmp:
+        Path(tmp, "zip").mkdir()
+        if files:
+            Path(tmp, "zip", "package-source.zip").write_bytes(artifact(10, "package-source", files)[1])
+        done = subprocess.run([sys.executable, Path(__file__).parent / "take_source.py", "zip", SOURCE, digest, "out"],
+                              cwd=tmp, capture_output=True, text=True)
+        if why:
+            assert done.returncode == 1 and why in done.stderr, done
+        else:
+            assert done.returncode == 0 and {p.name: p.read_bytes() for p in Path(tmp, "out").iterdir()} == {SOURCE: b"source"}, done
 
 # the whole script, with a `gh` that answers from files: a download that fails, or is not what GitHub
 # listed, leaves no record; it is not taken for a failed build

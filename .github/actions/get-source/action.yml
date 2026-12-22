@@ -1,0 +1,31 @@
+# Ours, not r-universe's.
+name: 'Get the source package'
+description: 'Copy the one source package, checked, out of its artifact into source-package/'
+inputs:
+  artifact:
+    description: 'ID of the artifact with the source package'
+    required: true
+  sha256:
+    description: 'sha256 of the source package'
+    required: true
+  sourcepkg:
+    description: 'File name of the source package'
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    # By id, since a name can be taken over by another job of the run. Kept as a zip: what else the
+    # source job put in it does not reach the workspace.
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        artifact-ids: ${{ inputs.artifact }}
+        path: source-artifact
+        skip-decompress: true
+    - shell: bash
+      env:
+        SOURCEPKG: ${{ inputs.sourcepkg }}
+        SHA256: ${{ inputs.sha256 }}
+      run: |
+        python3 "$GITHUB_ACTION_PATH/../../../scripts/take_source.py" source-artifact "$SOURCEPKG" "$SHA256" source-package
+        rm -r source-artifact
