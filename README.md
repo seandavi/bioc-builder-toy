@@ -70,6 +70,8 @@ git_last_commit: 1a2b3c4
 git_last_commit_date: 2026-12-01
 ```
 
+BiocCheck warns that it does not know these fields, as it does for Bioconductor's own tarballs.
+
 If a vignette fails to build, so does the package, as on Bioconductor's builders. r-universe would
 publish it without vignettes. Submodules are not fetched.
 
