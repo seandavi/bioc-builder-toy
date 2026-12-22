@@ -58,8 +58,8 @@ class Registry(BaseHTTPRequestHandler):
             rec = json.loads(body)
             s.want = {f["sha256"]: f["size_bytes"] for f in [rec["tarball"], *rec["binaries"]] if f}
             missing = [h for h in s.want if h not in s.files]
-            return self.answer(200, {"id": "7-1", "status": "incomplete" if missing else "stored",
-                                     "missing": missing, "trust": "report", "reasons": ["a trial"]})
+            return self.answer(200, {"id": s.id, "status": "incomplete" if missing else "stored",
+                                     "missing": missing, "trust": "report", "reasons": ["a trial", *s.padding]})
         digest = self.path.removeprefix("/v1/builds/7-1/files/")
         assert digest in s.want and len(body) == s.want[digest] and sha(body) == digest
         s.files[digest] = body
@@ -77,18 +77,20 @@ OK = {"builder": {"run_id": 7, "run_attempt": 1}, "tarball": file("demo_1.0.tar.
 FAILED_BUILD = {**OK, "tarball": None, "binaries": []}
 
 
-def run(rec=OK, faults=(), env={}, spoil=False):
+def run(rec=OK, faults=(), env={}, spoil=False, prepare=lambda files: None, id="7-1", padding=()):
     """Runs push.py's main. Returns (exit status, step status, receipt or None, server, printed)."""
     server = ThreadingHTTPServer(("127.0.0.1", 0), Registry)
     server.faults, server.calls, server.files, server.tokens = list(faults), [], {}, 0
+    server.id, server.padding = id, padding
     threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as tmp:
-        tmp = Path(tmp)
+        tmp = Path(tmp).resolve()
         for f, data in ((OK["tarball"], SOURCE), (OK["binaries"][0], b"other" if spoil else BINARY)):
             (tmp / f["artifact"]).mkdir()
             (tmp / f["artifact"] / f["file"]).write_bytes(data)
         (tmp / "record.json").write_text(json.dumps(rec))
+        prepare(tmp)
         os.environ.update({"REGISTRY": base, "ACTIONS_ID_TOKEN_REQUEST_URL": f"{base}/token?v=1",
                            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-token", "GITHUB_RUN_ATTEMPT": "1",
                            "GITHUB_OUTPUT": str(tmp / "output"), "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
@@ -146,6 +148,31 @@ assert (code, status, s.calls) == (1, "failed", []) and "sha256 differs" in out
 for bad in ({"file": "gone.zip"}, {"file": "../record.json"}, {"artifact": "..", "file": "x"}):
     code, _, _, s, out = run({**OK, "binaries": [{**OK["binaries"][0], **bad}]})
     assert code == 1 and s.calls == [] and "no file" in out, bad
+def link(whole_directory):
+    def prepare(files):
+        path = files / OK["binaries"][0]["artifact"] / ("" if whole_directory else OK["binaries"][0]["file"])
+        path.rename(files / "elsewhere")
+        path.symlink_to(files / "elsewhere")
+    return prepare
+for whole_directory in (False, True):  # the right bytes, but through a link
+    code, _, _, s, out = run(prepare=link(whole_directory))
+    assert code == 1 and s.calls == [] and "no file" in out
 code, _, _, s, out = run(env={"GITHUB_RUN_ATTEMPT": "2"})
 assert code == 1 and s.calls == [] and "re-run the summary job" in out
+
+# an answer about another build, or without end, is no receipt; nor is one that never comes
+code, status, receipt, _, out = run(FAILED_BUILD, id="7-2")
+assert (code, status, receipt) == (1, "failed", None) and "answered for build '7-2', not 7-1" in out
+code, status, receipt, _, out = run(FAILED_BUILD, padding=["x" * push.MAX_ANSWER])
+assert (code, status, receipt) == (1, "failed", None) and "an answer over" in out
+push.DEADLINE = 0.002
+code, status, _, _, out = run(faults=[("POST", 503, "busy")] * push.TRIES)
+assert (code, status) == (1, "failed") and "not stored within" in out
+
+# a token goes over https only, and the registry's words cannot start a workflow command
+code, status, _, s, out = run(env={"REGISTRY": "http://registry.example"})
+assert (code, status, s.calls) == (1, "failed", []) and "is not https" in out
+push.DEADLINE = 60
+code, _, _, _, out = run(faults=[("POST", 422, "bad\n::add-mask::x")])
+assert code == 1 and "\n::add-mask" not in out and "bad ::add-mask::x" in out
 print("ok")

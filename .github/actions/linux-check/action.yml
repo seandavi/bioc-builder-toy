@@ -26,18 +26,20 @@ runs:
       id: check
       shell: bash
       run: |
-        R CMD check ${{inputs.sourcepkg}} --library=mylib --install=check:install.log ${{inputs.checkargs}} || true
+        R CMD check "$SOURCEPKG" --library=mylib --install=check:install.log ${{inputs.checkargs}} || true
         Rscript "${GITHUB_ACTION_PATH}/../results.R"
       env:
+        SOURCEPKG: ${{inputs.sourcepkg}} # Local change: through env
         R_CHECK_ENVIRON: ${{github.action_path}}/../check.Renviron
 
     - name: Inspect check outputs
       if: ${{ !cancelled() }}
       id: results
       shell: bash
+      env:
+        SOURCEPKG: ${{inputs.sourcepkg}} # Local change: through env
       run: |
         echo "DISTRO=$(lsb_release -sc)" >> $GITHUB_OUTPUT
-        SOURCEPKG="${{ inputs.sourcepkg }}"
         PKGNAME=$(echo $SOURCEPKG | cut -d '_' -f1)
         for BINARYPKG in *-linux-gnu.tar.gz; do
           echo "Built binary package: $BINARYPKG"

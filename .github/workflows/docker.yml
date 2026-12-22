@@ -1,7 +1,7 @@
 # Build a package's Linux binaries inside bioconductor/bioconductor_docker, the way
 # Bioconductor's container-binaries repository is built, as one Actions job per arch.
 # Reusable: call it after rubuild.yml in the same run, since it installs that run's
-# source tarball (artifact package-source) instead of rebuilding it.
+# source tarball instead of rebuilding it.
 name: Docker binaries
 
 on:
@@ -21,8 +21,28 @@ on:
         description: Per-arch image references, pinned by digest
         type: string
         required: true
+      distro:
+        description: Ubuntu release of that image; the job fails when the image has moved to another
+        type: string
+        required: true
+      r:
+        description: R version of the same run's rubuild.yml, "release" or "devel"
+        type: string
+        required: true
+      package:
+        description: Name of the package
+        type: string
+        required: true
+      sourcepkg:
+        description: File name of its source package
+        type: string
+        required: true
+      artifact:
+        description: ID of the artifact with the source package
+        type: string
+        required: true
 
-# The job runs package code.
+# The job runs package code. Nothing is restored from or saved to a cache.
 permissions:
   contents: read
 
@@ -40,10 +60,20 @@ jobs:
     defaults:
       run:
         shell: bash  # explicit, for pipefail: the default shell has none
+    env:
+      PACKAGE: ${{ inputs.package }}
+      FILE: ${{ inputs.sourcepkg }}
     steps:
+      - name: Check the image's distribution
+        # the record takes it from the workflow, not from this job
+        env:
+          DISTRO: ${{ inputs.distro }}
+        run: |
+          . /etc/os-release
+          [ "$VERSION_CODENAME" = "$DISTRO" ] || { echo "::error::the image is $VERSION_CODENAME: update distro in scripts/resolve.py"; exit 1; }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: package-source
+          artifact-ids: ${{ inputs.artifact }}
 
       - name: Install dependencies
         id: deps
@@ -55,10 +85,6 @@ jobs:
         env:
           BIOCMANAGER_SITE_REPOSITORY: https://${{ inputs.universe }}.r-universe.dev
         run: |
-          FILE=$(ls *.tar.gz)
-          echo "FILE=$FILE" >> "$GITHUB_ENV"
-          echo "PACKAGE=${FILE%%_*}" >> "$GITHUB_ENV"
-          echo "r=$( [ "$R_VERSION" = devel ] && echo devel || echo release )" >> "$GITHUB_OUTPUT"
           echo "rversion=$(Rscript -e 'cat(format(getRversion()))')" >> "$GITHUB_OUTPUT"
           Rscript - "$FILE" <<'EOF'
           f <- commandArgs(TRUE)
@@ -75,21 +101,10 @@ jobs:
         # R CMD INSTALL test-loads the installed package, so a binary here is one that loads.
         run: R CMD INSTALL --build "$FILE" 2>&1 | tee build.log
 
-      - name: Write pkgdata.txt
-        # The same file r-universe's store-package writes, plus IMAGE, so record.py reads
-        # every package artifact one way.
-        id: pkgdata
+      - name: Verdict
+        id: verdict
         if: always()
-        env:
-          IMAGE: ${{ fromJSON(inputs.images)[matrix.arch] }}
-        run: |
-          bin=$(ls *_R_*.tar.gz 2>/dev/null | head -1 || true)
-          verdict=$([ -n "$bin" ] && echo OK || echo FAIL)
-          . /etc/os-release
-          printf "%s='%s'\n" JOB_STATUS "${{ job.status }}" DISTRO "$VERSION_CODENAME" FILE "$bin" \
-            TARGET linux CHECKSTATUS "$verdict" IMAGE "$IMAGE" > pkgdata.txt
-          cat pkgdata.txt
-          echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+        run: echo "verdict=$(ls *_R_*.tar.gz > /dev/null 2>&1 && echo OK || echo FAIL)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: artifact
@@ -100,7 +115,6 @@ jobs:
           path: |
             *_R_*.tar.gz
             build.log
-            pkgdata.txt
 
       # Experiment: does r-universe's Linux binary from this run load in this image? If it
       # always does, the container-binaries build is redundant with r-universe's.
@@ -109,7 +123,7 @@ jobs:
         # pattern matching nothing is not an error.
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: package-linux-${{ steps.deps.outputs.r }}-${{ matrix.arch }}
+          pattern: package-linux-${{ inputs.r }}-${{ matrix.arch }}
           path: r-universe
           merge-multiple: true
       - name: Load r-universe's binary in this image
@@ -119,14 +133,17 @@ jobs:
         run: |
           mkdir -p ru-lib
           R CMD INSTALL -l ru-lib r-universe/*.tar.gz
-          Rscript -e "library('$PACKAGE', lib.loc = 'ru-lib')"
+          Rscript -e 'library(Sys.getenv("PACKAGE"), lib.loc = "ru-lib", character.only = TRUE)'
       - name: Summary
         if: always()
+        env:
+          IMAGE: bioconductor_docker:${{ inputs.tag }} ${{ matrix.arch }}
+          LOADS: ${{ steps.load.outcome || 'no binary' }}
         run: |
-          echo "### bioconductor_docker:${{ inputs.tag }} ${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "### $IMAGE" >> "$GITHUB_STEP_SUMMARY"
           ls *_R_*.tar.gz >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "no binary" >> "$GITHUB_STEP_SUMMARY"
-          echo "r-universe ${{ steps.deps.outputs.r }} binary loads here: ${{ steps.load.outcome || 'no binary' }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "r-universe's Linux binary loads here: $LOADS" >> "$GITHUB_STEP_SUMMARY"
       # r-universe's convention, which record.py parses: config, R version, verdict, artifact id.
-      - name: "${{'Conclude'}}: docker-${{ inputs.tag }}-${{ matrix.arch }}: ${{ steps.deps.outputs.rversion }}: ${{ steps.pkgdata.outputs.verdict || 'FAIL' }}: ${{ steps.artifact.outputs.artifact-id }}"
+      - name: "${{'Conclude'}}: docker-${{ inputs.tag }}-${{ matrix.arch }}: ${{ steps.deps.outputs.rversion }}: ${{ steps.verdict.outputs.verdict || 'FAIL' }}: ${{ steps.artifact.outputs.artifact-id }}"
         if: always()
         run: echo "Artifact URL ${{ steps.artifact.outputs.artifact-url }}"

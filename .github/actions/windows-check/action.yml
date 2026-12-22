@@ -24,9 +24,10 @@ runs:
       id: check
       shell: cmd
       run: |
-        R CMD check ${{inputs.sourcepkg}} --library=mylib --install=check:install.log ${{inputs.checkargs}} || true
+        R CMD check "%SOURCEPKG%" --library=mylib --install=check:install.log ${{inputs.checkargs}} || true
         Rscript ${{github.action_path}}/../results.R
       env:
+        SOURCEPKG: ${{inputs.sourcepkg}} # Local change: through env
         R_CHECK_ENVIRON: ${{github.action_path}}/../check.Renviron
         R_PROFILE_USER: ${{github.action_path}}/../Rprofile
 
@@ -34,8 +35,9 @@ runs:
       if: ${{ !cancelled() }}
       id: results
       shell: bash
+      env:
+        SOURCEPKG: ${{inputs.sourcepkg}} # Local change: through env
       run: |
-        SOURCEPKG="${{ inputs.sourcepkg }}"
         BINARYPKG="${SOURCEPKG%tar.gz}zip"
         PKGNAME=$(echo $SOURCEPKG | cut -d '_' -f1)
         if [ -f "${BINARYPKG}" ]; then

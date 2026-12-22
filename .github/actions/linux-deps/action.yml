@@ -16,8 +16,9 @@ runs:
     - id: getdeps
       name: Install package dependencies
       run: |
-        Rscript "${GITHUB_ACTION_PATH}/../getdeps.R" "${{inputs.sourcepkg}}"
+        Rscript "${GITHUB_ACTION_PATH}/../getdeps.R" "$SOURCEPKG"
         mkdir -p mylib
       shell: bash
       env:
+        SOURCEPKG: ${{inputs.sourcepkg}} # Local change: through env
         R_ENVIRON_USER: ${{github.action_path}}/../check.Renviron

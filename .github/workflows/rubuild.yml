@@ -32,6 +32,22 @@ on:
         description: Upstream branch the commit is on, recorded in DESCRIPTION
         type: string
         default: ''
+      package:
+        description: Name of the package at that commit (this and the next three are from resolve.py)
+        type: string
+        required: true
+      sourcepkg:
+        description: File name of its source package
+        type: string
+        required: true
+      ostype:
+        description: Its OS_type, if any
+        type: string
+        default: ''
+      compiled:
+        description: Not empty when it has compiled code
+        type: string
+        default: ''
       subdir:
         description: Directory to find R package
         type: string
@@ -45,17 +61,13 @@ on:
         type: number
         default: 90  # what r-universe gives Bioconductor packages
     outputs:
-      package:
-        description: "Name of the package if build was tried"
-        value: ${{ jobs.source.outputs.package }}
-      version:
-        description: "Version of the package"
-        value: ${{ jobs.source.outputs.version }}
-      sourcepkg:
-        description: "Filename of the source package, if R CMD build made one"
-        value: ${{ jobs.source.outputs.sourcepkg }}
+      artifact:
+        description: "ID of the artifact with the source package, if R CMD build made one"
+        value: ${{ jobs.source.outputs.artifact }}
 
-# Every job here runs package code.
+# Every job here runs package code, so a job's outputs are the package's word. They only choose what
+# the other jobs here install and build, as data in `with` and `env`, never inside a script.
+# Nothing is restored from or saved to a cache, since a cache outlives the run.
 permissions:
   contents: read
 
@@ -77,17 +89,12 @@ jobs:
       run:
         shell: bash  # explicit, for pipefail: the default shell has none
     outputs:
-      sourcepkg: ${{ steps.build.outputs.sourcepkg }}
-      package: ${{ steps.info.outputs.package }}
-      version: ${{ steps.info.outputs.version }}
-      ostype: ${{ steps.info.outputs.ostype }}
-      compiled: ${{ steps.info.outputs.compiled }}
+      artifact: ${{ steps.build.outcome == 'success' && steps.artifact.outputs.artifact-id || '' }}
       sysreqs: ${{ steps.info.outputs.sysreqs }}
       jags: ${{ steps.info.outputs.jags }}
       quarto: ${{ steps.info.outputs.quarto }}
       golang: ${{ steps.info.outputs.golang }}
       cargo: ${{ steps.info.outputs.cargo }}
-      matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - name: Free disk space on runner
         # in the background: it takes a minute, and only a package with huge dependencies needs it
@@ -95,7 +102,9 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: .builder
-          sparse-checkout: scripts
+          sparse-checkout: |
+            scripts
+            .github/actions
           persist-credentials: false
       - name: Check out the package
         env:
@@ -103,103 +112,103 @@ jobs:
           COMMIT: ${{ inputs.ref }}
           BRANCH: ${{ inputs.branch }}
           SUBDIR: ${{ inputs.subdir }}
+          PACKAGE: ${{ inputs.package }}
         run: |
-          dir=$(basename "$URL" .git)
-          .builder/scripts/source_checkout.sh "$URL" "$COMMIT" "$BRANCH" "$dir" "$SUBDIR"
-          echo "PKGDIR=$dir${SUBDIR:+/$SUBDIR}" >> "$GITHUB_ENV"
+          .builder/scripts/source_checkout.sh "$URL" "$COMMIT" "$BRANCH" "$PACKAGE" "$SUBDIR"
+          echo "PKGDIR=$PACKAGE${SUBDIR:+/$SUBDIR}" >> "$GITHUB_ENV"
       - name: Read what the package needs
         id: info
-        run: Rscript .builder/scripts/source_info.R "$PKGDIR" .deps
+        env:
+          SOURCEPKG: ${{ inputs.sourcepkg }}
+        run: Rscript .builder/scripts/source_info.R "$PKGDIR" .deps "$SOURCEPKG"
       - name: "Get dependences"
-        uses: r-universe-org/actions/linux-deps@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+        uses: ./.builder/.github/actions/linux-deps
         timeout-minutes: 60
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: .deps/${{ steps.info.outputs.sourcepkg }}
+          sourcepkg: .deps/${{ inputs.sourcepkg }}
       - name: R CMD build
         id: build
         timeout-minutes: ${{ inputs.timeout }}
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
-          SOURCEPKG: ${{ steps.info.outputs.sourcepkg }}
+          SOURCEPKG: ${{ inputs.sourcepkg }}
           DISPLAY: ':6'
         run: |
           Xvfb :6 -screen 0 1280x1024x24 > /tmp/X.log 2>&1 &
           R CMD build "$PKGDIR" 2>&1 | tee build.log
           test -f "$SOURCEPKG"
-          echo "sourcepkg=$SOURCEPKG" >> "$GITHUB_OUTPUT"
       - name: "Store source package"
-        uses: r-universe-org/actions/store-package@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
-        if: ${{ !cancelled() && steps.info.outputs.package }}
+        uses: ./.builder/.github/actions/store-package
+        if: ${{ !cancelled() && steps.info.outcome == 'success' }}
         id: artifact
         with:
           name: package-source
           overwrite: true
           JOB_STATUS: ${{ job.status }}
-          FILE: ${{ steps.build.outputs.sourcepkg }}
-          TARGET: ${{ steps.build.outputs.sourcepkg && 'source' || 'failure' }}
-      - name: Choose architectures
-        id: matrix
-        # The architectures r-universe builds for. Packages without compiled code need only one.
-        env:
-          COMPILED: ${{ steps.info.outputs.compiled }}
-        run: |
-          both='["x86_64","arm64"]'
-          if [ "$COMPILED" ]; then linux=$both macos=$both; else linux='["x86_64"]' macos='["arm64"]'; fi
-          echo "matrix={\"linux\":$linux,\"windows\":$linux,\"macos\":$macos}" >> "$GITHUB_OUTPUT"
+          FILE: ${{ steps.build.outcome == 'success' && inputs.sourcepkg || '' }}
+          TARGET: ${{ steps.build.outcome == 'success' && 'source' || 'failure' }}
       - name: "${{'Conclude'}}: source: ${{ steps.info.outputs.rversion }}: ${{ steps.build.outcome == 'success' && 'OK' || 'ERROR' }}: ${{ steps.artifact.outputs.artifact-id }}"
         if: always()
         run: echo "Artifact URL ${{steps.artifact.outputs.artifact-url}}"
 
   linux:
     needs: [source]
-    if: ${{ !cancelled() && !contains(inputs.skip, 'linux') && needs.source.outputs.sourcepkg }}
+    if: ${{ !cancelled() && !contains(inputs.skip, 'linux') && needs.source.outputs.artifact }}
     runs-on: ubuntu-26.04${{matrix.arch=='arm64' && '-arm' || ''}}
     timeout-minutes: 150
     name: linux-${{ inputs.r }}-${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(needs.source.outputs.matrix).linux }}
+        # The architectures r-universe builds for. Packages without compiled code need only one.
+        arch: ${{ fromJSON(inputs.compiled && '["x86_64","arm64"]' || '["x86_64"]') }}
     container:
       image: ${{ inputs.image }}
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: .builder
+          sparse-checkout: .github/actions
+          persist-credentials: false
       - name: "Prepare Linux system"
         timeout-minutes: 10
-        uses: r-universe-org/actions/linux-prep@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+        uses: ./.builder/.github/actions/linux-prep
+        with:
+          source-artifact: ${{ needs.source.outputs.artifact }}
       - name: "Install system packages"
         # r-universe's linux-deps reads these from a DESCRIPTION field we don't add to the package
         if: needs.source.outputs.sysreqs
         env:
           SYSREQS: ${{ needs.source.outputs.sysreqs }}
-        run: apt-get update && apt-get install -y $SYSREQS
+        run: apt-get update && apt-get install -y -- $SYSREQS
       - name: "Get dependences"
         id: deps
-        uses: r-universe-org/actions/linux-deps@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+        uses: ./.builder/.github/actions/linux-deps
         timeout-minutes: 60
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ needs.source.outputs.sourcepkg }}
-      - name: Build package "${{needs.source.outputs.package}}"
-        uses: r-universe-org/actions/linux-build@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+          sourcepkg: ${{ inputs.sourcepkg }}
+      - name: Build package "${{ inputs.package }}"
+        uses: ./.builder/.github/actions/linux-build
         timeout-minutes: ${{ inputs.timeout }}
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ needs.source.outputs.sourcepkg }}
+          sourcepkg: ${{ inputs.sourcepkg }}
       - name: "R CMD check"
-        uses: r-universe-org/actions/linux-check@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+        uses: ./.builder/.github/actions/linux-check
         id: check
         timeout-minutes: 60
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ needs.source.outputs.sourcepkg }}
+          sourcepkg: ${{ inputs.sourcepkg }}
       - name: "Store binaries"
         id: artifact
-        uses: r-universe-org/actions/store-package@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+        uses: ./.builder/.github/actions/store-package
         if: ${{ always() && steps.check.outputs.binarypkg }}
         with:
           name: package-linux-${{ inputs.r }}-${{ matrix.arch }}
@@ -215,59 +224,65 @@ jobs:
 
   windows:
     needs: [source]
-    if: ${{ !cancelled() && !contains(inputs.skip, 'windows') && needs.source.outputs.sourcepkg }}
+    if: ${{ !cancelled() && !contains(inputs.skip, 'windows') && needs.source.outputs.artifact }}
     runs-on: ${{matrix.arch=='arm64' && 'windows-11-arm' || 'windows-2025'}}
     timeout-minutes: 150
     name: windows-${{ inputs.r }}-${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(needs.source.outputs.matrix).windows }}
+        arch: ${{ fromJSON(inputs.compiled && '["x86_64","arm64"]' || '["x86_64"]') }}
     steps:
-      - name: "Prepare Windows system"
-        timeout-minutes: 10
-        uses: r-universe-org/actions/windows-prep@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          path: .builder
+          sparse-checkout: .github/actions
+          persist-credentials: false
+      - name: "Prepare Windows system"
+        timeout-minutes: 20
+        uses: ./.builder/.github/actions/windows-prep
+        with:
+          source-artifact: ${{ needs.source.outputs.artifact }}
           jags: ${{ needs.source.outputs.jags }}
           quarto: ${{ needs.source.outputs.quarto }}
           cargo: ${{ needs.source.outputs.cargo }}
       - name: Install R-${{ inputs.r }} for Windows
         timeout-minutes: 10
-        uses: r-universe-org/actions/setup-r@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+        uses: ./.builder/.github/actions/setup-r
         id: install-r
         with:
           r-version: ${{ inputs.r }}
       - name: "Get dependences"
         id: deps
-        uses: r-universe-org/actions/windows-deps@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+        uses: ./.builder/.github/actions/windows-deps
         timeout-minutes: 60
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ needs.source.outputs.sourcepkg }}
-      - name: Build package "${{needs.source.outputs.package}}"
-        uses: r-universe-org/actions/windows-build@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+          sourcepkg: ${{ inputs.sourcepkg }}
+      - name: Build package "${{ inputs.package }}"
+        uses: ./.builder/.github/actions/windows-build
         timeout-minutes: ${{ inputs.timeout }}
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ needs.source.outputs.sourcepkg }}
-          ostype: ${{ needs.source.outputs.ostype }}
+          sourcepkg: ${{ inputs.sourcepkg }}
+          ostype: ${{ inputs.ostype }}
       # ponytail: r-universe's runners have no LaTeX, so PDF vignettes/tests fail; TinyTeX
       # for every package costs ~1 min, gate it on the package's needs if that adds up.
       - name: "Install TinyTeX"
         uses: r-lib/actions/setup-tinytex@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
       - name: "R CMD check"
-        uses: r-universe-org/actions/windows-check@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+        uses: ./.builder/.github/actions/windows-check
         id: check
         timeout-minutes: 60
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ needs.source.outputs.sourcepkg }}
+          sourcepkg: ${{ inputs.sourcepkg }}
       - name: "Store binaries"
         id: artifact
-        uses: r-universe-org/actions/store-package@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+        uses: ./.builder/.github/actions/store-package
         if: ${{ always() && steps.check.outputs.binarypkg }}
         with:
           name: package-windows-${{ inputs.r }}-${{ matrix.arch }}
@@ -284,59 +299,65 @@ jobs:
   # Release only: neither CRAN nor r-universe has package binaries for R-devel on macOS.
   macos:
     needs: [source]
-    if: ${{ !cancelled() && !contains(inputs.skip, 'macos') && inputs.r == 'release' && needs.source.outputs.sourcepkg }}
+    if: ${{ !cancelled() && !contains(inputs.skip, 'macos') && inputs.r == 'release' && needs.source.outputs.artifact }}
     runs-on: macos-${{ matrix.arch == 'x86_64' && '15-intel' || '15' }}
     timeout-minutes: 150
     name: macos-${{ inputs.r }}-${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(needs.source.outputs.matrix).macos }}
+        arch: ${{ fromJSON(inputs.compiled && '["x86_64","arm64"]' || '["arm64"]') }}
     steps:
-      - name: "Prepare macOS system"
-        timeout-minutes: 10
-        uses: r-universe-org/actions/macos-prep@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          path: .builder
+          sparse-checkout: .github/actions
+          persist-credentials: false
+      - name: "Prepare macOS system"
+        timeout-minutes: 20
+        uses: ./.builder/.github/actions/macos-prep
+        with:
+          source-artifact: ${{ needs.source.outputs.artifact }}
           version: ${{ inputs.r }}
           golang: ${{ needs.source.outputs.golang }}
           jags: ${{ needs.source.outputs.jags }}
           quarto: ${{ needs.source.outputs.quarto }}
       - name: Install R-${{ inputs.r }} for MacOS
         timeout-minutes: 10
-        uses: r-universe-org/actions/setup-r@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+        uses: ./.builder/.github/actions/setup-r
         id: install-r
         with:
           r-version: ${{ inputs.r }}
       - name: "Get dependences"
         id: deps
-        uses: r-universe-org/actions/macos-deps@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+        uses: ./.builder/.github/actions/macos-deps
         timeout-minutes: 60
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ needs.source.outputs.sourcepkg }}
-      - name: Build package "${{needs.source.outputs.package}}"
-        uses: r-universe-org/actions/macos-build@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+          sourcepkg: ${{ inputs.sourcepkg }}
+      - name: Build package "${{ inputs.package }}"
+        uses: ./.builder/.github/actions/macos-build
         timeout-minutes: ${{ inputs.timeout }}
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ needs.source.outputs.sourcepkg }}
+          sourcepkg: ${{ inputs.sourcepkg }}
       # ponytail: r-universe's runners have no LaTeX, so PDF vignettes/tests fail; TinyTeX
       # for every package costs ~1 min, gate it on the package's needs if that adds up.
       - name: "Install TinyTeX"
         uses: r-lib/actions/setup-tinytex@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
       - name: "R CMD check"
-        uses: r-universe-org/actions/macos-check@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+        uses: ./.builder/.github/actions/macos-check
         id: check
         timeout-minutes: 60
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ needs.source.outputs.sourcepkg }}
+          sourcepkg: ${{ inputs.sourcepkg }}
       - name: "Store binaries"
         id: artifact
-        uses: r-universe-org/actions/store-package@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+        uses: ./.builder/.github/actions/store-package
         if: ${{ always() && steps.check.outputs.binarypkg }}
         with:
           name: package-macos-${{ inputs.r }}-${{ matrix.arch }}
@@ -352,46 +373,54 @@ jobs:
 
   bioconductor:
     needs: [source]
-    if: ${{ !cancelled() && needs.source.outputs.sourcepkg }}
+    if: ${{ !cancelled() && needs.source.outputs.artifact }}
     runs-on: ubuntu-26.04
     timeout-minutes: 100
     name: bioc-checks
+    continue-on-error: true  # advisory: it never fails the run, and its verdict is in the record
     container:
       image: ${{ inputs.image }}
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: .builder
+          sparse-checkout: .github/actions
+          persist-credentials: false
       - name: "Prepare Linux system"
         timeout-minutes: 10
-        uses: r-universe-org/actions/linux-prep@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+        uses: ./.builder/.github/actions/linux-prep
+        with:
+          source-artifact: ${{ needs.source.outputs.artifact }}
       - name: "Install system packages"
         # r-universe's linux-deps reads these from a DESCRIPTION field we don't add to the package
         if: needs.source.outputs.sysreqs
         env:
           SYSREQS: ${{ needs.source.outputs.sysreqs }}
-        run: apt-get update && apt-get install -y $SYSREQS
+        run: apt-get update && apt-get install -y -- $SYSREQS
       - name: "Get dependences"
         id: deps
-        uses: r-universe-org/actions/linux-deps@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+        uses: ./.builder/.github/actions/linux-deps
         timeout-minutes: 60
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ needs.source.outputs.sourcepkg }}
-      - name: Run BiocCheck for "${{needs.source.outputs.package}}"
-        uses: r-universe-org/actions/bioc-check@f2bcdeb07a19d2d92ad1a0524fb197e550753187 # v12
+          sourcepkg: ${{ inputs.sourcepkg }}
+      - name: Run BiocCheck for "${{ inputs.package }}"
+        uses: ./.builder/.github/actions/bioc-check
         id: check
         timeout-minutes: 60
         env:
           GITHUB_PAT: ${{secrets.GITHUB_TOKEN}}
         with:
-          sourcepkg: ${{ needs.source.outputs.sourcepkg }}
-      - name: Store ${{needs.source.outputs.package}}.BiocCheck
+          sourcepkg: ${{ inputs.sourcepkg }}
+      - name: Store ${{ inputs.package }}.BiocCheck
         id: artifact
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bioc-checks
           overwrite: true
-          path: ${{needs.source.outputs.package}}.BiocCheck
+          path: ${{ inputs.package }}.BiocCheck
       - name: "${{'Conclude'}}: bioc-checks: ${{ steps.deps.outputs.rversion }}: ${{ steps.check.outputs.checkstatus || 'FAIL' }}: ${{ steps.artifact.outputs.artifact-id }}"
         run: echo "Artifact URL ${{steps.artifact.outputs.artifact-url}}"
         if: always()

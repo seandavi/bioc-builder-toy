@@ -16,5 +16,6 @@ fetch id:
 
 # Unit tests of the scripts
 test:
+    python3 scripts/test_resolve.py
     python3 scripts/test_record.py
     python3 scripts/test_push.py

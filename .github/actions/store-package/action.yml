@@ -25,29 +25,37 @@ runs:
   using: "composite"
   steps: 
     - shell: bash
+      env: # Local change: inputs through env
+        JOB_STATUS: ${{ inputs.JOB_STATUS }}
+        DISTRO: ${{ inputs.DISTRO }}
+        FILE: ${{ inputs.FILE }}
+        TARGET: ${{ inputs.TARGET }}
+        CHECKSTATUS: ${{ inputs.CHECKSTATUS }}
       run: |
-        echo "JOB_STATUS='${{ inputs.JOB_STATUS }}'" > pkgdata.txt
-        echo "DISTRO='${{ inputs.DISTRO }}'" >> pkgdata.txt
-        echo "FILE='${{ inputs.FILE }}'" >> pkgdata.txt
-        echo "TARGET='${{ inputs.TARGET }}'" >> pkgdata.txt
-        echo "CHECKSTATUS='${{ inputs.CHECKSTATUS }}'" >> pkgdata.txt
+        echo "JOB_STATUS='$JOB_STATUS'" > pkgdata.txt
+        echo "DISTRO='$DISTRO'" >> pkgdata.txt
+        echo "FILE='$FILE'" >> pkgdata.txt
+        echo "TARGET='$TARGET'" >> pkgdata.txt
+        echo "CHECKSTATUS='$CHECKSTATUS'" >> pkgdata.txt
         echo "STOREDATE=$(date '+%Y%m%d')" >> pkgdata.txt
 
     - shell: bash
+      env: # Local change: input through env
+        FILE: ${{ inputs.FILE }}
       run: |
         if [ "$PKGTYPE" = "data" ]; then
           MAXSIZE="1000M"
         else
           MAXSIZE="100M"
         fi
-        if [ -n "$(find "${{ inputs.FILE }}" -prune -size +$MAXSIZE)" ]; then
-          echo "File ${{ inputs.FILE }} is larger than $MAXSIZE. This is not allowed"
+        if [ -n "$(find "$FILE" -prune -size +$MAXSIZE)" ]; then
+          echo "File $FILE is larger than $MAXSIZE. This is not allowed"
           exit 1
         fi
 
     - name: "Save source package"
       id: upload
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2; local change: pinned
       with:
         name:  ${{ inputs.name }}
         path: |

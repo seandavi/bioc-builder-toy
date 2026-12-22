@@ -11,6 +11,7 @@ runs:
       ## NOTE: ${{github.action_path}} does not work within container script, we need $GITHUB_ACTION_PATH
     - name: Build the package
       shell: bash
-      run: R CMD INSTALL ${{inputs.sourcepkg}} --library=mylib --build 2>&1 | tee install.log
+      run: R CMD INSTALL "$SOURCEPKG" --library=mylib --build 2>&1 | tee install.log
       env:
+        SOURCEPKG: ${{inputs.sourcepkg}} # Local change: through env
         R_ENVIRON_USER: ${{github.action_path}}/../check.Renviron

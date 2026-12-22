@@ -1,6 +1,9 @@
 name: 'Prepare MacOS system'
 description: 'Prepare system for building R packages'
 inputs:
+  source-artifact: # Local change
+    description: 'ID of the artifact with the source package'
+    required: true
   version:
     description: 'Version of R'
     required: true
@@ -39,15 +42,8 @@ runs:
         sudo chown $USER /opt
         echo "ARCH=$(uname -m)" >> $GITHUB_ENV
 
-    - name: Cache tools
-      uses: actions/cache@v5
-      with:
-        path: |
-          /opt/X11
-          /opt/gfortran
-          /opt/R/x86_64
-          /opt/R/arm64
-        key: ${{ runner.os }}-${{ inputs.version }}-27
+    # Local change: no actions/cache step for /opt/X11, /opt/gfortran and /opt/R. It saved them after
+    # package code had run, for later builds to use.
 
     - shell: bash
       run: |
@@ -197,7 +193,8 @@ runs:
       if: inputs.golang
 
     - name: Get source package
-      uses: actions/download-artifact@v8
+      # Local change: pinned, and by id: a name can be taken over by another job of the run
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
-        name: package-source
+        artifact-ids: ${{inputs.source-artifact}}
         path: .

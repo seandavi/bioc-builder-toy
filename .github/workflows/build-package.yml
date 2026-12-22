@@ -14,10 +14,10 @@ on:
         description: Branch or commit to build (Bioconductor git uses devel / RELEASE_3_xx)
         default: devel
       universe:
-        description: r-universe the dependencies come from; empty picks bioc-release for a RELEASE_* branch, else bioc
+        description: r-universe the dependencies come from; empty picks the branch's own
         default: ''
       branch:
-        description: Upstream branch a sha ref is on (e.g. RELEASE_3_24); ignored when ref is a branch name
+        description: Upstream branch a sha ref is on (devel or RELEASE_3_24); ignored when ref is a branch name
         default: ''
       subdir:
         description: Package subdirectory, if any
@@ -29,62 +29,49 @@ on:
         description: Caller's correlation id, shown in the run name
         default: ''
 
-# Jobs that run package code (build, docker) get this and nothing more. The summary and push jobs
-# ask for what they need, and run no package code.
+# Jobs that run package code (build, docker) get this and nothing more. The other jobs run no package
+# code and trust none of those: see the README, "Trust". Only push may have id-token: write.
 permissions:
   contents: read
 
 jobs:
   resolve:
-    # Everything that depends on the branch is decided here: the exact commit, the R version, the
-    # images and where dependencies come from.
+    # Everything the record needs to be sure of is decided here, before package code runs: the exact
+    # commit, the package's name and version, the R version, the images.
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     outputs:
       sha: ${{ steps.r.outputs.sha }}
       branch: ${{ steps.r.outputs.branch }}
+      package: ${{ steps.r.outputs.package }}
+      version: ${{ steps.r.outputs.version }}
+      sourcepkg: ${{ steps.r.outputs.sourcepkg }}
+      ostype: ${{ steps.r.outputs.ostype }}
+      compiled: ${{ steps.r.outputs.compiled }}
       universe: ${{ steps.r.outputs.universe }}
       r: ${{ steps.r.outputs.r }}
+      r_line: ${{ steps.r.outputs.r_line }}
       image: ${{ steps.r.outputs.image }}
-      tag: ${{ steps.r.outputs.tag }}
+      distro: ${{ steps.r.outputs.distro }}
       images: ${{ steps.image.outputs.images }}
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
       - id: r
         env:
           REPOSITORY: ${{ inputs.repository }}
           REF: ${{ inputs.ref }}
           BRANCH: ${{ inputs.branch }}
           UNIVERSE: ${{ inputs.universe }}
-        run: |
-          if line=$(git ls-remote --exit-code "$REPOSITORY" "refs/heads/$REF"); then
-            sha=$(cut -f1 <<< "$line" | head -1) branch=$REF
-          elif [[ $REF =~ ^[0-9a-f]{40}$ ]]; then
-            sha=$REF branch=$BRANCH  # a commit; the record's commit is always a full sha
-          else
-            echo "::error::$REF is neither a branch of $REPOSITORY nor a full commit sha"; exit 1
-          fi
-          # One R version per branch. The images change only when someone changes them here, which
-          # is what decides the R version on Linux. Digests: README, "Versions".
-          base=ghcr.io/r-universe-org/base-image
-          if [[ $branch == RELEASE_* ]]; then
-            r=release universe=bioc-release tag=$branch
-            image=$base@sha256:82430edf74f8a9bc1b4fe3041c22c5fcd5351ffa4c2ad1665c473205b3df3302  # R 4.6.2
-          else  # devel, and anything else (a sha without a branch)
-            r=devel universe=bioc tag=devel
-            image=$base@sha256:0b63a8b894f552bde6c0628f8fbdf5065c45a2a1912a303cb9faad4269f492c6  # R 4.7.0 devel
-          fi
-          {
-            echo "sha=$sha"
-            echo "branch=$branch"
-            echo "tag=$tag"
-            echo "r=$r"
-            echo "image=$image"
-            echo "universe=${UNIVERSE:-$universe}"
-          } | tee -a "$GITHUB_OUTPUT"
+          SUBDIR: ${{ inputs.subdir }}
+        run: python3 -I scripts/resolve.py
       - id: image
         # The tag's per-arch digests, so the docker jobs run, and the record names, one exact image.
         if: ${{ !contains(inputs.skip, 'docker') }}
         env:
-          TAG: ${{ steps.r.outputs.tag }}
+          TAG: ${{ steps.r.outputs.branch }}
         run: |
           repo=bioconductor/bioconductor_docker
           docker buildx imagetools inspect --raw "$repo:$TAG" | jq -c --arg repo "$repo" '
@@ -101,6 +88,10 @@ jobs:
       repository: ${{ inputs.repository }}
       ref: ${{ needs.resolve.outputs.sha }}
       branch: ${{ needs.resolve.outputs.branch }}
+      package: ${{ needs.resolve.outputs.package }}
+      sourcepkg: ${{ needs.resolve.outputs.sourcepkg }}
+      ostype: ${{ needs.resolve.outputs.ostype }}
+      compiled: ${{ needs.resolve.outputs.compiled }}
       subdir: ${{ inputs.subdir }}
       skip: ${{ inputs.skip }}
       universe: ${{ needs.resolve.outputs.universe }}  # dependencies come from <universe>.r-universe.dev
@@ -109,86 +100,76 @@ jobs:
     # ponytail: waits for every rubuild platform, since a caller can't need one job of a
     # reusable workflow; split rubuild's source job out if the wait matters.
     needs: [resolve, build]
-    if: ${{ !cancelled() && needs.build.outputs.sourcepkg && !contains(inputs.skip, 'docker') }}
+    if: ${{ !cancelled() && needs.build.outputs.artifact && !contains(inputs.skip, 'docker') }}
     uses: ./.github/workflows/docker.yml
     with:
-      tag: ${{ needs.resolve.outputs.tag }}
+      tag: ${{ needs.resolve.outputs.branch }}
       images: ${{ needs.resolve.outputs.images }}
+      distro: ${{ needs.resolve.outputs.distro }}
+      r: ${{ needs.resolve.outputs.r }}
+      package: ${{ needs.resolve.outputs.package }}
+      sourcepkg: ${{ needs.resolve.outputs.sourcepkg }}
+      artifact: ${{ needs.build.outputs.artifact }}
       universe: ${{ needs.resolve.outputs.universe }}
 
   summary:
     # Writes record.json (build record v2, seandavi/bioc-infrastructure#288) as artifact `record`,
-    # on every run, failed ones included, and attests the package files it names.
+    # on every run, failed ones included, and with the package files it names as artifact `delivery`.
+    # If anything a package job left behind does not fit, this fails and there is no record.
     needs: [resolve, build, docker]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
-      actions: read        # this run's jobs and artifacts
+      actions: read  # this run's jobs and artifacts
       contents: read
-      id-token: write      # attestation
-      attestations: write
+    outputs:
+      delivery: ${{ steps.delivery.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           sparse-checkout: scripts
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        continue-on-error: true  # a run that built nothing still gets a record
-        with:
-          pattern: package-*
-          path: artifacts
       - name: Write record.json
-        id: record
         env:
           GH_TOKEN: ${{ github.token }}
           R: ${{ needs.resolve.outputs.r }}
-          RUN: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
           CONTEXT: >-
             {"builder": {"id": "bioc-builder-toy", "trust": "report",
                          "gh_repo": ${{ toJSON(github.repository) }}, "workflow_ref": ${{ toJSON(github.workflow_ref) }},
                          "run_id": ${{ github.run_id }}, "run_attempt": ${{ github.run_attempt }},
                          "run_url": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
                          "correlation_id": ${{ toJSON(inputs.run_id) }}},
-             "source": {"git_url": ${{ toJSON(inputs.repository) }}, "ref": ${{ toJSON(inputs.ref) }},
-                        "branch": ${{ toJSON(needs.resolve.outputs.branch) }}, "commit": ${{ toJSON(needs.resolve.outputs.sha) }},
-                        "subdir": ${{ toJSON(inputs.subdir) }}},
-             "image": ${{ toJSON(needs.resolve.outputs.image) }},
-             "bioc_branch": ${{ toJSON(needs.resolve.outputs.tag) }}, "universe": ${{ toJSON(needs.resolve.outputs.universe) }},
-             "package": ${{ toJSON(needs.build.outputs.package) }}, "version": ${{ toJSON(needs.build.outputs.version) }}}
+             "repository": ${{ toJSON(inputs.repository) }}, "ref": ${{ toJSON(inputs.ref) }},
+             "subdir": ${{ toJSON(inputs.subdir) }}, "resolved": ${{ toJSON(needs.resolve.outputs) }}}
         run: |
-          mkdir -p artifacts record
-          jq . <<< "$CONTEXT" > context.json
-          gh api --paginate "$RUN/jobs" --jq '.jobs[] | tojson' > jobs.ndjson
-          gh api --paginate "$RUN/artifacts" --jq '.artifacts[] | tojson' > artifacts.ndjson
-          python3 -I scripts/record.py context.json jobs.ndjson artifacts.ndjson artifacts > record/record.json
+          python3 -I scripts/record.py delivery
           jq -r '"### \(.package) \(.version): \(.status)", "",
-                 "| job | R | verdict |", "|---|---|---|",
-                 (.jobs[] | select(.config) | "| \(.config) | \(.r_version) | \(.verdict) |")' \
-            record/record.json >> "$GITHUB_STEP_SUMMARY"
+                 "| job | R | verdict | attempt |", "|---|---|---|---|",
+                 (.jobs[] | select(.config) | "| \(.config) | \(.r_version) | \(.verdict) | \(.attempt) |")' \
+            delivery/record.json >> "$GITHUB_STEP_SUMMARY"
           if [ "$R" = devel ]; then
             printf '\nmacOS is not built: there are no R-devel binaries for it.\n' >> "$GITHUB_STEP_SUMMARY"
           fi
-          # the files the record names, for the attestation
-          { echo "subjects<<EOF"
-            jq -r '(.tarball // empty), .binaries[] | "artifacts/\(.artifact)/\(.file)"' record/record.json
-            echo EOF; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: record
-          path: record/record.json
+          path: delivery/record.json
           overwrite: true  # a re-run's record replaces the earlier attempt's
-      - name: Attest package files
-        if: steps.record.outputs.subjects != ''
-        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: delivery
         with:
-          subject-path: |
-            ${{ steps.record.outputs.subjects }}
-            record/record.json
+          name: delivery
+          path: delivery
+          overwrite: true
+          compression-level: 0  # packages are compressed already
+          retention-days: 1  # copies, for the push job
 
   push:
     # Sends the record and the files it names to the registry (ADR 0021 in
     # seandavi/bioc-infrastructure). Failed builds are sent too. The registry checks this job's
-    # OIDC token, so the job runs no package code and nothing here is a secret.
+    # OIDC token, so nothing here is a secret. The job runs only this repository's code, and sees
+    # nothing of the package but the files the summary job picked.
     # Repository variable REGISTRY_PUSH: "required" once the registry must have the endpoint, "off"
     # to never push (a fork); unset, a registry without the endpoint is reported and that is all.
     needs: summary
@@ -197,6 +178,7 @@ jobs:
     if: ${{ !cancelled() && needs.summary.result == 'success' && vars.REGISTRY_PUSH != 'off' && github.ref == 'refs/heads/main' }}
     environment: registry-push
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
@@ -207,20 +189,14 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: record
-          path: record
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: package-*
-          path: artifacts
+          artifact-ids: ${{ needs.summary.outputs.delivery }}
+          path: delivery
       - name: Push the build
         id: push
         env:
           REGISTRY: ${{ vars.REGISTRY || 'https://registry.bioconductor.org' }}
           PUSH_REQUIRED: ${{ vars.REGISTRY_PUSH == 'required' }}
-        run: |
-          mkdir -p artifacts
-          python3 -I scripts/push.py record/record.json artifacts receipt.json
+        run: python3 -I scripts/push.py delivery/record.json delivery/files receipt.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.push.outputs.status == 'stored'
         with:

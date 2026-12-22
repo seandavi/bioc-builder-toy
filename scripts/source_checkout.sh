@@ -16,11 +16,19 @@ git checkout -q FETCH_HEAD
 [ "$(git rev-parse HEAD)" = "$commit" ]
 
 cd "./$subdir"
-# Any git_* field already there is replaced. Blank lines go too: a field after one would start a
-# second DCF record. LC_ALL=C because not every DESCRIPTION is valid UTF-8.
-LC_ALL=C sed -i -E -e '/^[[:space:]]*$/d' -e '/^git_(url|branch|last_commit|last_commit_date):/d' -e '$a\' DESCRIPTION
-{
+# The fields go at the end of the first record, since R reads no further, and replace whole fields of
+# those names there, continuation lines included. LC_ALL=C: not every DESCRIPTION is valid UTF-8.
+fields=$(
   echo "git_url: $url"
   [ -z "$branch" ] || echo "git_branch: $branch"
   git log -1 --abbrev=7 --date=short --format='git_last_commit: %h%ngit_last_commit_date: %cd'
-} >> DESCRIPTION
+)
+FIELDS=$fields LC_ALL=C awk '
+  done { print; next }
+  /^[[:space:]]*$/ { if (started) { print ENVIRON["FIELDS"]; print; done = 1 }; next }
+  { started = 1 }
+  /^[^[:space:]]/ { drop = /^git_(url|branch|last_commit|last_commit_date)[[:space:]]*:/ }
+  !drop
+  END { if (!done) print ENVIRON["FIELDS"] }
+' DESCRIPTION > DESCRIPTION.new
+mv DESCRIPTION.new DESCRIPTION

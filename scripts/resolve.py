@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Decide what a run builds, before any package code runs.
+
+Usage: resolve.py, with the inputs in the environment: REPOSITORY, REF, BRANCH, SUBDIR, UNIVERSE.
+
+Writes step outputs to $GITHUB_OUTPUT: the exact commit, the package's name and version from that
+commit's DESCRIPTION, and what its Bioconductor branch decides (BRANCHES). The later jobs and the
+record take these from here, never from a job that ran package code. DESCRIPTION is read as text out
+of git; nothing is checked out or run. Every value is validated, so it is safe in a file name.
+"""
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+# One R version per Bioconductor branch. A branch that is not here is not built: a new release needs
+# its R version and images chosen by hand. Digests: README, "Versions".
+BASE = "ghcr.io/r-universe-org/base-image@sha256:"
+BRANCHES = {
+    "devel": {
+        "r": "devel", "r_line": "4.7", "universe": "bioc", "distro": "resolute",
+        "image": BASE + "0b63a8b894f552bde6c0628f8fbdf5065c45a2a1912a303cb9faad4269f492c6",  # R 4.7.0 devel
+    },
+    "RELEASE_3_24": {
+        "r": "release", "r_line": "4.6", "universe": "bioc-release", "distro": "resolute",
+        "image": BASE + "82430edf74f8a9bc1b4fe3041c22c5fcd5351ffa4c2ad1665c473205b3df3302",  # R 4.6.2
+    },
+}
+
+SHA = re.compile(r"[0-9a-f]{40}")
+# https, no user or password, and a last part that can be a directory name
+URL = re.compile(r"https://[A-Za-z0-9.-]+(:\d+)?(/[A-Za-z0-9._~+-]+)*/[A-Za-z0-9][A-Za-z0-9._-]*", re.A)
+SUBDIR = re.compile(r"([A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*)?")
+UNIVERSE = re.compile(r"[a-z0-9][a-z0-9-]*")
+PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9.]{0,98}[A-Za-z0-9]")  # R's rule, and a length
+VERSION = re.compile(r"(?=.{1,50}$)\d+([.-]\d+)+", re.A)
+OS_TYPE = re.compile(r"(unix|windows)?")
+
+
+class Refused(Exception):
+    pass
+
+
+def valid(what, pattern, value):
+    if not pattern.fullmatch(value):
+        raise Refused(f"{what} {value!r} is not valid")  # repr: no line breaks into the job log
+    return value
+
+
+def git(*args, cwd=None):
+    """git's output, or None when it fails."""
+    done = subprocess.run(["git", *args], cwd=cwd, stdout=subprocess.PIPE, timeout=600,
+                          env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    return done.stdout.decode("latin-1") if done.returncode == 0 else None
+
+
+def target(url, ref, branch):
+    """(commit, branch) for a ref. A full sha is a commit, even if a branch has that name."""
+    is_sha = SHA.fullmatch(ref)
+    branch = branch if is_sha else ref
+    if branch not in BRANCHES:
+        raise Refused(f"branch {branch!r} has no R version here: pass one of {', '.join(BRANCHES)}"
+                      + (" as input `branch`, the branch the commit is on" if is_sha else " or a full commit sha"))
+    if is_sha:
+        return ref, branch
+    # ls-remote matches the end of a ref's name, so look for the exact one
+    listed = git("ls-remote", url, f"refs/heads/{ref}")
+    if listed is None:
+        raise Refused(f"cannot read {url}")
+    heads = dict(reversed(line.split("\t")) for line in listed.splitlines())
+    if f"refs/heads/{ref}" not in heads:
+        raise Refused(f"{url} has no branch {ref}")
+    return heads[f"refs/heads/{ref}"], branch
+
+
+def fields(description):
+    """The first record of a DCF file."""
+    out, key = {}, None
+    for line in description.lstrip().splitlines():
+        if not line.strip():
+            break
+        if line[0] in " \t":
+            if key:
+                out[key] += "\n" + line.strip()
+            continue
+        key, _, value = line.partition(":")
+        if key in out:
+            raise Refused(f"DESCRIPTION has the field {key!r} twice")
+        out[key] = value.strip()
+    return out
+
+
+def package(url, sha, subdir):
+    """What the commit says about itself."""
+    with tempfile.TemporaryDirectory() as repo:
+        git("init", "-q", "--bare", repo)
+        if git("fetch", "-q", "--depth", "1", url, sha, cwd=repo) is None:
+            raise Refused(f"cannot fetch commit {sha} from {url}")
+        if (git("rev-parse", "FETCH_HEAD^{commit}", cwd=repo) or "").strip() != sha:
+            raise Refused(f"{sha} is not a commit of {url}")
+        at = f"{sha}:{subdir}/" if subdir else f"{sha}:"
+        text = git("cat-file", "blob", f"{at}DESCRIPTION", cwd=repo)
+        if text is None:
+            raise Refused(f"no DESCRIPTION in {subdir or 'the repository'} at {sha}")
+        compiled = git("ls-tree", "-d", sha, "--", f"{subdir}/src".lstrip("/"), cwd=repo)
+    d = fields(text)
+    name = valid("Package", PACKAGE, d.get("Package", ""))
+    version = valid("Version", VERSION, d.get("Version", ""))
+    return {"package": name, "version": version, "sourcepkg": f"{name}_{version}.tar.gz",
+            "ostype": valid("OS_type", OS_TYPE, d.get("OS_type", "")), "compiled": "yes" if compiled else ""}
+
+
+def resolve(url, ref, branch="", subdir="", universe=""):
+    valid("repository", URL, url)
+    valid("subdir", SUBDIR, subdir)
+    if universe:
+        valid("universe", UNIVERSE, universe)
+    sha, branch = target(url, ref, branch)
+    valid("commit", SHA, sha)
+    chosen = BRANCHES[branch]
+    return {"sha": sha, "branch": branch, **chosen, "universe": universe or chosen["universe"], **package(url, sha, subdir)}
+
+
+if __name__ == "__main__":
+    try:
+        outputs = resolve(*(os.environ.get(k, "") for k in ("REPOSITORY", "REF", "BRANCH", "SUBDIR", "UNIVERSE")))
+    except Refused as e:
+        sys.exit(f"::error::{e}")
+    with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+        for k, v in outputs.items():
+            print(f"{k}={v}")
+            print(f"{k}={v}", file=f)

@@ -1,6 +1,9 @@
 name: 'Prepare Windows'
 description: 'Prepare Windows'
 inputs:
+  source-artifact: # Local change
+    description: 'ID of the artifact with the source package'
+    required: true
   java:
     description: 'Package depends on rJava'
     required: false
@@ -27,12 +30,8 @@ runs:
       shell: pwsh
       if: runner.arch == 'arm64'
 
-    - name: Cache Rtools
-      uses: actions/cache@v5
-      with:
-        path: ${{ env.RTOOLS45_AARCH64_HOME }}
-        key: ${{ runner.os }}-${{ runner.arch }}-rtools45-6768-6492
-      if: runner.arch == 'arm64'
+    # Local change: no actions/cache step for Rtools. It saved Rtools after package code had run, for
+    # later builds to use.
 
     - name: Install Rtools on ARM64
       run: |
@@ -123,13 +122,14 @@ runs:
       continue-on-error: true
 
     - name: Get source package
-      uses: actions/download-artifact@v8
+      # Local change: pinned, and by id: a name can be taken over by another job of the run
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
-        name: package-source
+        artifact-ids: ${{inputs.source-artifact}}
         path: .
 
 # Adds a preinstalled (cached) python version to the path
     - name: Set python version
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0; local change: pinned
       with:
         python-version: '3.13'
