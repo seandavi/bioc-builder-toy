@@ -89,7 +89,7 @@ dt { font-size: 0.85rem; color: var(--soft); }
 .tally { margin-right: 0.6em; white-space: nowrap; }
 .tally:last-child { margin-right: 0; }
 progress { width: 8rem; height: 0.55rem; accent-color: var(--accent); vertical-align: 0.05em; }
-[data-link="lost"] main, [data-link="lost"] .vitals { opacity: 0.6; }
+[data-link="lost"] main, [data-link="lost"] .vitals { opacity: 0.75; }
 
 /* Sections */
 section { margin-top: 2.2rem; }
