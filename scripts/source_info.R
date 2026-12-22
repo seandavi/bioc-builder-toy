@@ -40,8 +40,9 @@ sysreqs <- grep("^[a-z0-9][a-z0-9.+-]+$", unique(sysreqs), value = TRUE)
 sysreqs <- paste(grep("libcurl|pandoc|cargo|rustc", sysreqs, value = TRUE, invert = TRUE), collapse = " ")
 output("sysreqs", sysreqs)
 
-# Many vignettes need these without declaring them; Bioconductor's and r-universe's builders have both.
-if (length(desc$VignetteBuilder)) direct <- union(direct, c("rmarkdown", "markdown"))
+# Also installed, though a package may not declare them: tinytex, which the image's pdflatex wrapper
+# calls and which only its release R has, and what many knitr vignettes use without saying so.
+direct <- union(direct, c("tinytex", if (length(desc$VignetteBuilder)) c("rmarkdown", "markdown")))
 stub <- c(desc[c("Package", "Version")], Suggests = paste(setdiff(direct, "R"), collapse = ", "),
           if (nzchar(sysreqs)) c("Config/pak/sysreqs" = sysreqs))
 dir.create(file.path(args[2], desc$Package), recursive = TRUE)
