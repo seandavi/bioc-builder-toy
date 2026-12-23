@@ -6,7 +6,8 @@ to install dependencies, build and check, without a universe or r-universe's dep
 
 One dispatch builds one commit on the one R version its Bioconductor branch uses, and pushes the
 finished build to the Bioconductor registry. Everything stays as run artifacts too (`package-*`,
-`bioc-checks`, `record`, `receipt`).
+`bioc-checks`, `record`, `receipt`, `outputs-receipt`). Two more, `delivery` and `outputs`, hold copies for
+the `push` job and are kept a day.
 
 ## Jobs
 
@@ -23,8 +24,8 @@ map a job to a platform by that prefix. A skipped matrix job keeps its unexpande
 | `build / macos-release-<arch>` | The same on macOS, release only |
 | `build / bioc-checks` | BiocCheck; advisory, so it can fail in a run that passes |
 | `docker / docker-<tag>-<arch>` | Linux binary built in `bioconductor/bioconductor_docker` |
-| `summary` | Writes the build record |
-| `push` | Sends the build to the registry |
+| `summary` | Writes the build record; collects the jobs' logs and check output |
+| `push` | Sends the build, then the logs and check output, to the registry |
 
 `<r>` is `release` or `devel`, `<tag>` is `devel` or `RELEASE_3_xx`, `<arch>` is `x86_64` or
 `arm64`. A package without compiled code gets `x86_64` only on Linux and Windows, and `arm64` only
@@ -122,12 +123,37 @@ the run, fails with the reason: a refusal, an answer about another build, a file
 the record, or no success within 20 minutes.
 
 - To push again, re-run the `summary` job, not `push`: a token can push only its own attempt, and
-  `summary` writes the new attempt's record.
+  `summary` writes the new attempt's record. Every job's logs and check output go with it again.
 - The registry accepts builds from this workflow on `main` only.
 - Only runs of `main` push. The job uses the environment `registry-push`, which is limited to `main`
   and which the registry requires in the token. No other job may use it.
 - The repository variable `REGISTRY_PUSH` set to `off` turns pushing off, for a fork. Any other value,
   or none, changes nothing. `REGISTRY` overrides the registry's URL.
+
+### Logs and check output
+
+GitHub deletes a run's logs and artifacts after a while, so the registry gets a copy of what people read
+([bioc-infrastructure#384](https://github.com/seandavi/bioc-infrastructure/issues/384)). For every job in
+the record (all but `summary` and `push`), failed and inherited ones included, `scripts/outputs.py` puts in
+artifact `outputs`:
+
+- `<job id>.log.gz`: the job's log;
+- `<job id>.check.gz`: a JSON object, file name to text, of the `00check.log`, `00install.out`,
+  `*.Rout`, `*.fail`, `00BiocCheck.log` and `build.log` in the job's artifact. A job with none has no
+  such file.
+
+Longer text loses its middle, and a line in it says how many bytes. The limits are 50 MB for a gzipped log
+(and 250 MB before gzip), 4 MB for a check file and 16 MB for all of a job's.
+
+They never hold up the package files. `summary` collects them after it has uploaded `delivery`, and `push`
+downloads and sends them, in at most 5 minutes, after it has uploaded `receipt`. Each of these steps may fail
+or run out of time, and the run still ends green with its receipt. What would leave less than 2 GB of the
+runner's disk free is not collected.
+
+`receipt` is from before they are sent, so its `outputs_missing` lists every log. Artifact `outputs-receipt`
+is the registry's answer after them, and lists the logs it still lacks. There is none if the sending was cut
+short. A registry whose receipt has no `outputs_missing` does not take logs yet: `push` warns once and sends
+none.
 
 ## Trust
 
@@ -147,7 +173,11 @@ is that **one package cannot affect another package's build**. So:
   takes that one file, checked, to a directory of its own (`.github/actions/get-source`), and nothing
   else the source job uploaded. `summary` checks that the file it reads is that one, and that every job
   was given it.
-- `push` gets those copies (artifact `delivery`, kept a day), not the package jobs' artifacts.
+- Logs and check output are the package's own text, passed on for people to read. `scripts/outputs.py` reads
+  the files out of the zip by the same rules, up to a limit, and unpacks nothing to disk. No decision
+  depends on them.
+- `push` gets those copies (artifacts `delivery` and `outputs`, by the ids `summary` gives), not the package
+  jobs' artifacts.
 - No job restores or saves a cache, since a package could change what a later build restores.
 
 What this does not check: **a verdict is the package job's own claim**, as it is on r-universe. Package

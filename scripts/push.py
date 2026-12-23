@@ -2,9 +2,11 @@
 """Push one finished build to the registry and keep its receipt.
 
 Usage: push.py RECORD_JSON FILES_DIR RECEIPT_JSON
+       push.py RECORD_JSON FILES_DIR RECEIPT_JSON OUTPUTS_DIR NEW_RECEIPT_JSON
 
 RECORD_JSON is the run's build record v2 and FILES_DIR the files it names, one directory per
-artifact; record.py made both. Protocol (seandavi/bioc-infrastructure, ADR 0021):
+artifact; record.py made both. The first form pushes them and writes the receipt.
+Protocol (seandavi/bioc-infrastructure, ADR 0021):
 
     POST $REGISTRY/v1/builds                          the record -> {status, missing: [sha256], ...}
     PUT  $REGISTRY/v1/builds/{id}/files/{sha256}      each missing file
@@ -15,6 +17,16 @@ minutes. Network errors, 5xx, 401 (an expired token), 408 and 429 are retried wi
 other error is the registry's final word and fails at once with its reason. An answer that is too
 long, or about another build, is an error too. One deadline covers the whole push: tokens, transfers
 and retries. A push that ends without a receipt exits with status 1.
+
+The second form comes after that, as a step of its own, and sends the jobs' logs and check output,
+which outputs.py put in OUTPUTS_DIR (seandavi/bioc-infrastructure#384). It has OUTPUTS_DEADLINE:
+
+    PUT  $REGISTRY/v1/builds/{id}/jobs/{job_id}/log      each job of the record, gzipped
+    PUT  $REGISTRY/v1/builds/{id}/jobs/{job_id}/check    the same, for a job that has any
+    POST again                                           NEW_RECEIPT_JSON, with what is missing now
+
+Trouble with those is a warning, not an exit status. RECEIPT_JSON is only read, so it stays good.
+It is one script with two forms because `python3 -I`, which push runs, cannot import a sibling.
 """
 import hashlib
 import http.client
@@ -33,6 +45,8 @@ DELAY = 2.0  # seconds before the first retry, doubling up to MAX_DELAY: about f
 MAX_DELAY = 60  # the registry has lost its database for over a minute at a time (bioc-infrastructure#372)
 TIMEOUT = 300  # seconds without progress on one connection
 DEADLINE = 20 * 60  # seconds for the whole push, whatever it is doing then; the job's timeout-minutes is above it
+OUTPUTS_DEADLINE = 5 * 60  # seconds for all logs and check output; their step's timeout-minutes is above it
+OUTPUT_TRIES = 4  # for each of them, so that one the registry cannot take leaves time for the others
 MAX_ANSWER = 1 << 20  # bytes; a receipt names at most 64 files
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
@@ -41,7 +55,15 @@ class Failed(Exception):
     pass
 
 
-def send(method, url, bearer, body):
+class Expired(Exception):
+    """The time is up. Not a Failed, so that nothing that handles one call's failure goes on after it."""
+
+
+def warn(text):
+    print(" ".join(f"::warning::{text}".split()))
+
+
+def send(method, url, bearer, body, content_type):
     """One request; body is bytes, or a Path to stream. Returns (status, answer)."""
     u = urlsplit(url)
     if u.scheme != "https" and u.hostname not in ("localhost", "127.0.0.1"):
@@ -53,7 +75,7 @@ def send(method, url, bearer, body):
         try:
             conn.request(method, u.path + (f"?{u.query}" if u.query else ""), body=stream or body, headers={
                 "Authorization": f"Bearer {bearer}", "User-Agent": "bioc-package-builder",
-                "Content-Type": "application/octet-stream" if stream else "application/json",
+                "Content-Type": content_type,
                 "Content-Length": str(body.stat().st_size if stream else len(body))})
         except (BrokenPipeError, ConnectionResetError):
             if conn.sock is None:
@@ -70,13 +92,13 @@ def send(method, url, bearer, body):
             stream.close()
 
 
-def call(method, url, bearer, body=b""):
+def call(method, url, bearer, body=b"", content_type="application/json", tries=TRIES):
     """A request with retries, answered as parsed JSON. bearer() gives the token for each try."""
-    for attempt in range(TRIES):
+    for attempt in range(tries):
         time.sleep(min(DELAY * 2 ** (attempt - 1), MAX_DELAY) if attempt else 0)
         token = bearer()
         try:
-            status, raw = send(method, url, token, body)
+            status, raw = send(method, url, token, body, content_type)
         except (OSError, http.client.HTTPException) as e:
             problem = f"{type(e).__name__}: {e}"
         else:
@@ -144,12 +166,34 @@ def push(registry, record, directory, bearer=oidc_token):
             if digest not in files:
                 raise Failed(f"the registry asks for {digest}, which the record does not name")
             print(f"sending {files[digest].name} ({files[digest].stat().st_size} bytes)")
-            call("PUT", f"{builds}/{id}/files/{digest}", bearer, files[digest])
+            call("PUT", f"{builds}/{id}/files/{digest}", bearer, files[digest], "application/octet-stream")
     raise Failed(f"not stored after {TRIES} rounds, still missing: {', '.join(missing) or 'nothing'}")
 
 
+def push_outputs(registry, record, directory, outputs, build, bearer=oidc_token):
+    """Push the logs and check output of a stored build; returns its new receipt, None if nothing was sent."""
+    if "outputs_missing" not in build:
+        warn("this registry does not take logs and check output yet: none sent")
+        return None
+    root = Path(outputs).resolve()
+    for job in json.loads(Path(record).read_bytes())["jobs"]:
+        for kind in ("log", "check"):
+            path = root / f"{job['job_id']}.{kind}.gz"
+            if path.resolve() != path or not path.is_file():
+                if kind == "log":  # not every job has check output
+                    warn(f"{job['name']}: there is no log to send")
+                continue
+            print(f"sending the {kind} of {job['name']} ({path.stat().st_size} bytes)")
+            try:
+                call("PUT", f"{registry}/v1/builds/{build['id']}/jobs/{job['job_id']}/{kind}", bearer, path,
+                     "application/gzip", OUTPUT_TRIES)
+            except Failed as e:
+                warn(f"{job['name']}: {kind} not sent: {e}")
+    return push(registry, record, directory, bearer)
+
+
 def expired(*_):
-    raise Failed(f"not stored within {DEADLINE} seconds")
+    raise Expired(f"not stored within {DEADLINE} seconds")
 
 
 def main(record, directory, receipt):
@@ -157,10 +201,11 @@ def main(record, directory, receipt):
     # An alarm, since a socket's timeout starts again with every byte: this ends a transfer under way.
     signal.signal(signal.SIGALRM, expired)
     signal.setitimer(signal.ITIMER_REAL, DEADLINE)
+    registry = os.environ["REGISTRY"].rstrip("/")
     try:
-        build = push(os.environ["REGISTRY"].rstrip("/"), record, directory)
+        build = push(registry, record, directory)
         signal.setitimer(signal.ITIMER_REAL, 0)
-    except Failed as e:
+    except (Failed, Expired) as e:
         signal.setitimer(signal.ITIMER_REAL, 0)
         line, failed = f"push failed: {e}", True
     else:
@@ -174,5 +219,21 @@ def main(record, directory, receipt):
     return int(failed)
 
 
+def main_outputs(record, directory, receipt, outputs, new_receipt):
+    signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, OUTPUTS_DEADLINE)
+    try:
+        build = push_outputs(os.environ["REGISTRY"].rstrip("/"), record, directory, outputs,
+                             json.loads(Path(receipt).read_bytes()))
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        if build:
+            Path(new_receipt).write_text(json.dumps(build, indent=2) + "\n")
+    except Expired:
+        warn("no time left for logs and check output: the registry may lack some")
+    except Exception as e:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        warn(f"logs and check output: {type(e).__name__}: {e}")
+
+
 if __name__ == "__main__":
-    sys.exit(main(*sys.argv[1:4]))
+    sys.exit((main if len(sys.argv) == 4 else main_outputs)(*sys.argv[1:]))

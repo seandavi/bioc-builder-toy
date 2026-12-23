@@ -1,6 +1,7 @@
 """python3 scripts/test_push.py: push.py against a local HTTP server that plays both the registry
 and GitHub's OIDC token service."""
 import contextlib
+import gzip
 import hashlib
 import io
 import json
@@ -48,7 +49,7 @@ class Registry(BaseHTTPRequestHandler):
         assert self.path == "/token?v=1&audience=https%3A%2F%2Fregistry.bioconductor.org", self.path
         assert self.headers["authorization"] == "Bearer request-token"
         s.tokens += 1
-        if s.slow == "token":
+        if s.slow == "token" or s.slow == "fifth token" and s.tokens == 5:  # the first four push the build
             return self.drip()
         self.answer(200, {"value": f"oidc-{s.tokens}"})
 
@@ -57,6 +58,12 @@ class Registry(BaseHTTPRequestHandler):
         s.calls.append((self.command, self.path, self.headers["authorization"]))
         if s.slow == "registry":
             return self.drip()
+        output = "/jobs/" in self.path
+        if output and s.slow == "outputs":
+            return self.drip()
+        if output and s.output_fault:
+            self.rfile.read(int(self.headers["content-length"]))
+            return self.answer(s.output_fault, {"error": "no\n::add-mask::x"})
         if s.faults and s.faults[0][0] == self.command:
             _, status, error = s.faults.pop(0)
             if status == "drop":
@@ -74,7 +81,16 @@ class Registry(BaseHTTPRequestHandler):
             s.want = {f["sha256"]: f["size_bytes"] for f in [rec["tarball"], *rec["binaries"]] if f}
             missing = [h for h in s.want if h not in s.files]
             return self.answer(200, {"id": s.id, "status": "incomplete" if missing else "stored",
-                                     "missing": missing, "trust": "report", "reasons": ["a trial", *s.padding]})
+                                     "missing": missing, "trust": "report", "reasons": ["a trial", *s.padding],
+                                     **({"outputs_missing": [{"job_id": j["job_id"], "kind": "log"} for j in rec["jobs"]
+                                                             if f"{j['job_id']}/log" not in s.outputs]}
+                                        if s.takes_outputs else {})})
+        if output and s.takes_outputs:
+            assert self.headers["content-type"] == "application/gzip"
+            assert set(s.want) <= set(s.files), "package files go first"
+            s.outputs[self.path.removeprefix("/v1/builds/7-1/jobs/")] = gzip.decompress(body)
+            return self.answer(200, {"status": "stored"})
+        assert self.headers["content-type"] == "application/octet-stream"
         digest = self.path.removeprefix("/v1/builds/7-1/files/")
         assert digest in s.want and len(body) == s.want[digest] and sha(body) == digest
         s.files[digest] = body
@@ -90,13 +106,19 @@ def file(name, artifact, data):
 OK = {"builder": {"run_id": 7, "run_attempt": 1}, "tarball": file("demo_1.0.tar.gz", "package-source", SOURCE),
       "binaries": [file("demo_1.0.zip", "package-windows-devel-x86_64", BINARY)]}
 FAILED_BUILD = {**OK, "tarball": None, "binaries": []}
+JOBS = [{"job_id": 1, "name": "resolve", "inherited": False}, {"job_id": 2, "name": "build / source", "inherited": False},
+        {"job_id": 3, "name": "build / linux", "inherited": True}]
+OUTPUTS = {"1.log.gz": b"resolved", "2.log.gz": b"built", "2.check.gz": b"{}", "3.log.gz": b"an earlier attempt's", "part": b"half"}
 
 
-def run(rec=OK, faults=(), env={}, spoil=False, prepare=lambda files: None, id="7-1", padding=(), slow=None):
-    """Runs push.py's main. Returns (exit status, receipt or None, server, printed)."""
+def run(rec=OK, faults=(), env={}, spoil=False, prepare=lambda files: None, id="7-1", padding=(), slow=None,
+        outputs=None, takes_outputs=False, output_fault=None):
+    """Runs push.py's main and, for `outputs`, main_outputs after it, as the workflow does. Returns
+    (exit status, receipt or None, server, printed); server.new_receipt is what main_outputs wrote."""
     server = ThreadingHTTPServer(("127.0.0.1", 0), Registry)
     server.faults, server.calls, server.files, server.tokens = list(faults), [], {}, 0
     server.id, server.padding, server.slow, server.daemon_threads = id, padding, slow, True
+    server.outputs, server.takes_outputs, server.output_fault = {}, takes_outputs, output_fault
     threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as tmp:
@@ -105,14 +127,23 @@ def run(rec=OK, faults=(), env={}, spoil=False, prepare=lambda files: None, id="
             (tmp / f["artifact"]).mkdir()
             (tmp / f["artifact"] / f["file"]).write_bytes(data)
         (tmp / "record.json").write_text(json.dumps(rec))
+        (tmp / "outputs").mkdir()
+        for name, data in (outputs or {}).items():
+            (tmp / "outputs" / name).write_bytes(gzip.compress(data))
         prepare(tmp)
         os.environ.update({"REGISTRY": base, "ACTIONS_ID_TOKEN_REQUEST_URL": f"{base}/token?v=1",
                            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-token", "GITHUB_RUN_ATTEMPT": "1",
                            "GITHUB_STEP_SUMMARY": str(tmp / "summary"), **env})
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            code = push.main(tmp / "record.json", tmp, tmp / "receipt.json")
-        receipt = tmp / "receipt.json"
+            args = tmp / "record.json", tmp, tmp / "receipt.json"
+            code = push.main(*args)
+            receipt, new = tmp / "receipt.json", tmp / "outputs-receipt.json"
+            if outputs is not None:
+                kept = receipt.read_bytes()
+                assert not push.main_outputs(*args, tmp / "outputs", new), "never an exit status"
+                assert receipt.read_bytes() == kept, "the first receipt stays as it is"
+        server.new_receipt = json.loads(new.read_text()) if new.exists() else None
         assert (tmp / "summary").read_text().startswith("### Registry")
         assert "oidc-" not in out.getvalue(), "tokens are never printed"
         server.shutdown()
@@ -191,4 +222,40 @@ assert (code, s.calls) == (1, []) and "is not https" in out
 push.DEADLINE = 60
 code, _, _, out = run(faults=[("POST", 422, "bad\n::add-mask::x")])
 assert code == 1 and "\n::add-mask" not in out and "bad ::add-mask::x" in out
+
+# logs and check output: after the package files, for every job, inherited ones too, with a receipt of
+# their own from after them; a failed build's are sent too
+SENT = {"1/log": b"resolved", "2/log": b"built", "2/check": b"{}", "3/log": b"an earlier attempt's"}
+for rec in (OK, FAILED_BUILD):
+    code, receipt, s, out = run({**rec, "jobs": JOBS}, outputs=OUTPUTS, takes_outputs=True)
+    assert (code, s.outputs, len(receipt["outputs_missing"]), s.new_receipt["outputs_missing"]) == (0, SENT, 3, []) and "::warning::" not in out, out
+    assert methods(s) == [*(["POST", "PUT", "PUT"] if rec is OK else []), "POST", *["PUT"] * 4, "POST"]
+code, receipt, s, out = run({**OK, "jobs": JOBS}, outputs=OUTPUTS)
+assert (code, receipt["status"], methods(s)) == (0, "stored", ["POST", "PUT", "PUT", "POST"]), "a registry that does not know them"
+assert s.new_receipt is None
+assert out.count("::warning::") == 1 and "does not take logs" in out
+
+# trouble with them is only a warning: refused, always failing, none staged, or not a plain file
+for fault, tries in ((404, 1), (413, 1), (500, push.OUTPUT_TRIES)):
+    code, receipt, s, out = run({**OK, "jobs": JOBS}, outputs=OUTPUTS, takes_outputs=True, output_fault=fault)
+    assert (code, len(s.new_receipt["outputs_missing"]), out.count("::warning::")) == (0, 3, 4) and f"HTTP {fault}" in out, out
+    assert len([c for c in s.calls if "/jobs/" in c[1]]) == 4 * tries and "\n::add-mask" not in out
+code, receipt, s, out = run({**OK, "jobs": JOBS}, outputs={}, takes_outputs=True)
+assert (code, s.outputs, out.count("there is no log")) == (0, {}, 3), out
+def linked(files):
+    (files / "outputs" / "2.log.gz").symlink_to(files / "record.json")
+code, _, s, out = run({**OK, "jobs": JOBS}, outputs={"1.log.gz": b"resolved"}, takes_outputs=True, prepare=linked)
+assert (code, s.outputs) == (0, {"1/log": b"resolved"}) and "build / source: there is no log" in out
+push_outputs, push.push_outputs = push.push_outputs, lambda *a: 1 / 0  # a bug of ours
+code, receipt, s, out = run({**OK, "jobs": JOBS}, outputs=OUTPUTS, takes_outputs=True)
+assert (code, receipt["status"], s.new_receipt) == (0, "stored", None) and "::warning::" in out and "ZeroDivisionError" in out
+push.push_outputs = push_outputs
+
+# they have a deadline of their own; the receipt stays
+push.OUTPUTS_DEADLINE = 0.3
+for slow in ("outputs", "fifth token"):
+    started = time.monotonic()
+    code, receipt, s, out = run({**OK, "jobs": JOBS}, outputs=OUTPUTS, takes_outputs=True, slow=slow)
+    assert (code, receipt["status"], s.new_receipt) == (0, "stored", None) and "no time left" in out, out
+    assert time.monotonic() - started < 5 and len([c for c in s.calls if "/jobs/" in c[1]]) == (slow == "outputs"), "nothing is tried after that"
 print("ok")
