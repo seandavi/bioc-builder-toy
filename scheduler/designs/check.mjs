@@ -7,8 +7,8 @@ import assert from "node:assert/strict";
 import { gzipSync } from "node:zlib";
 import { createWorld, isToy, STATES, MIN } from "./data.js";
 
-const VIEWS = { a: (await import("./a/view.js")).view, b: (await import("./b/view.js")).view, c: (await import("./c/view.js")).view };
-const LISTS = { a: { show: "finished" }, b: { show: "finished" }, c: { step: "linux" } };
+const VIEWS = { a: (await import("./a/view.js")).view, b: (await import("./b/view.js")).view, c: (await import("./c/view.js")).view, d: (await import("./d/view.js")).view };
+const LISTS = { a: { show: "finished" }, b: { show: "finished" }, c: { step: "linux" }, d: { show: "finished" } };
 const plain = (x) => JSON.parse(JSON.stringify(x));
 const kb = (n) => `${(n / 1024).toFixed(1)} KB`;
 const both = (value) => { const text = JSON.stringify(value); return [Buffer.byteLength(text), gzipSync(text).length]; };
@@ -35,6 +35,11 @@ for (const state of STATES) {
   if (state === "busy") assert(world.active.length >= 80 && world.running.length > 440 && macs === 50 && world.waiting.macos.length > 20);
   if (state === "release") assert(world.queue.length > 3000 && world.queueOutlook().empty_in);
   if (state === "trouble") assert(macs === 0 && world.problems().length === 3 && world.problems().every((p) => p.count >= 10));
+  const { held, counts, jobs: machines } = VIEWS.d(world);
+  const since = Object.values(held).map((x) => x[4]);
+  assert(since.every((at, i) => !i || since[i - 1] <= at), "what is held up is listed longest first");
+  assert.equal(counts.held > 0, state !== "quiet");
+  if (state === "trouble") assert(counts.held > counts.macs && counts.waiting === 0 && machines.macos[1] > 0, "every build that needs a Mac is held up, and none waits to start");
   assert.equal(createWorld("quiet", start, { builds: 0 }).active.length, 0);
 
   const jobs = world.running.length + world.waiting.macos.length + world.waiting.windows.length + world.waiting.linux.length;

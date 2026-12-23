@@ -26,6 +26,7 @@ const SHAPES = {
   failed: "M3.6 3.6l8.8 8.8M12.4 3.6l-8.8 8.8",
   advice: "M8 2.8v.7M8 7v6.2",
   stopped: "M8 2.5v6.5M8 12.2v1.3",
+  held: "M4 2.5h8M4 13.5h8M5 2.8c0 4 6 6.4 6 10.4M11 2.8c0 4-6 6.4-6 10.4",
   undelivered: "M2.5 13.5h11M8 10V2.5M4.8 5.4L8 2.2l3.2 3.2",
 };
 export function mark(name) {
@@ -62,7 +63,11 @@ export const resultLegend = (...names) => names.map((name) => [mark(name), ...RE
 // ---- Times ----
 
 let clock = Date.now(); // the time of the data shown, not of this computer
+let live = true; // false when paused or without a connection: then "just now" and "now" would be untrue
 export const now = () => clock;
+/** "now", or the time of the last data when no new data comes in. */
+export const nowWord = () => (live ? "now" : `at ${hourOf(clock)}`);
+export const isLive = () => live;
 export function span(ms) {
   const min = Math.floor(ms / MIN);
   if (min < 1) return "under 1 min";
@@ -71,7 +76,9 @@ export function span(ms) {
   return ms < 2 * DAY ? `${Math.round(ms / HOUR)} h` : `${Math.round(ms / DAY)} days`;
 }
 export const since = (at) => span(clock - at);
-export const ago = (at) => (clock - at < MIN ? "just now" : clock - at < 3 * HOUR || clock - at > 2 * DAY ? `${since(at)} ago` : `${Math.round((clock - at) / HOUR)} h ago`);
+/** Without new data the time itself: "3 min ago" would be wrong a minute later. */
+export const ago = (at) => (!live ? clockTime(at) : clock - at < MIN ? "just now" : clock - at < 3 * HOUR || clock - at > 2 * DAY ? `${since(at)} ago` : `${Math.round((clock - at) / HOUR)} h ago`);
+const clockTime = (at) => (new Date(at).toDateString() === new Date(clock).toDateString() ? `at ${hourOf(at)}` : `on ${new Date(at).toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${hourOf(at)}`);
 export const hourOf = (at) => new Date(at).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 export const time = (at, text) => h("time", { datetime: new Date(at).toISOString(), title: new Date(at).toLocaleString("en-US") }, text);
 /** Much longer than usual: over twice what nine in ten jobs of the kind need, and at least 30 minutes. */
@@ -96,7 +103,7 @@ export const outside = (what, label, text) => h("a", { href: `../outside.html?to
 
 export function searchForm() {
   const input = h("input", { id: "q", name: "package", type: "search", list: "names", autocomplete: "off", autocapitalize: "off", spellcheck: "false", value: params.package ?? "", required: true });
-  const names = h("datalist", { id: "names" });
+  const names = h("datalist", { id: "names", "data-keep": "names" });
   // 2,700 options are only made when someone is about to type.
   input.addEventListener("focus", () => { if (!names.children.length) names.append(...PACKAGES.map((name) => h("option", { value: name }))); });
   return h("form", { class: "find", role: "search" }, h("label", { for: "q" }, "Find a package"), h("span", { class: "field" }, input, h("button", {}, "Show")), names,
@@ -108,7 +115,7 @@ export const about = (idea) => h("div", { class: "about" },
   h("p", {}, h("strong", {}, "These builds are a trial and only give reports."), " They are not what ", h("code", {}, "BiocManager::install()"), " installs: that still comes from Bioconductor's own builds."));
 
 /** The words for each problem of the scheduler's list: whose it is, what it means, what to do. */
-function problemText(p) {
+export function problemText(p) {
   const minutes = since(p.since);
   if (p.id === "macs") return { title: `No Mac has started a job for ${minutes}`, whose: "GitHub, which lends the machines", text: `${plural(p.count, "macOS job")} ${p.count === 1 ? "waits" : "wait"}. Linux and Windows go on. Builds with a macOS job cannot finish until Macs are back; then they go on by themselves.` };
   if (p.id === "download") return { title: `${plural(p.count, "build")} hit the same error in ${minutes}`, whose: "Something they share, not the packages", text: "Their Windows jobs could not download the packages they depend on. The team that runs this system has to repeat them; package developers need not do anything." };
@@ -145,7 +152,7 @@ export function buildList(rows, total, page = 1) {
   return h("div", {},
     table(h("table", { class: "list" },
       h("thead", {}, h("tr", {}, ["Package", "State", "Jobs done", "When"].map((t) => h("th", { scope: "col" }, t)))),
-      h("tbody", {}, rows.map((b) => h("tr", {},
+      h("tbody", {}, rows.map((b) => h("tr", { "data-key": b.id },
         h("th", { scope: "row" }, packageLink(b), " ", streamTag(b.stream)),
         h("td", { class: "what" }, h("span", { class: "result" }, mark(stateOf(b)), resultWord(b)), why(b) && h("span", { class: "fine" }, why(b)), late(b) && h("span", { class: "fine" }, "waits for the registry")),
         h("td", { class: "n" }, b.started_at ? `${b.done} of ${b.total}` : "not started"),
@@ -172,7 +179,7 @@ export const jobTable = (jobs, usual, caption) => table(h("table", { class: "job
       : j.result === "failed" ? (CAUSES[j.cause].own ? ["failed", "failed"] : ["stopped", "stopped"]) : j.result === "advice" ? ["advice", "has advice"] : ["passed", "passed"];
     const waited = j.ready_at && (j.started_at ?? clock) - j.ready_at;
     const ran = j.started_at && (j.finished_at ?? clock) - j.started_at;
-    return h("tr", {}, h("th", { scope: "row" }, jobName(j.kind, j.arch)),
+    return h("tr", { "data-key": `${j.kind}-${j.arch}` }, h("th", { scope: "row" }, jobName(j.kind, j.arch)),
       h("td", { class: "what" }, h("span", { class: "result" }, mark(shape), word), j.cause && h("span", { class: "fine" }, CAUSES[j.cause].title)),
       h("td", { class: j.ready_at ? "n" : "n none", "data-label": "waited" }, j.ready_at ? span(waited) : "–"),
       h("td", { class: ran ? "n" : "n none", "data-label": "ran" }, ran ? span(ran) : "–", ran && !j.finished_at && usual[j.kind][0] ? h("span", { class: "fine" }, `usually ${span(usual[j.kind][0])}`) : null),
@@ -187,7 +194,7 @@ export const jobLegend = () => legend([
 export function answer(b, usualBuild, place) {
   const usual = usualBuild[0] ? ` Half of all builds need less than ${span(usualBuild[0])}, nine in ten less than ${span(usualBuild[1])}.` : "";
   if (!b.started_at) return `Seen, and waiting for its turn as number ${num(place)} in line.`;
-  if (!b.finished_at) return `Building now, for ${since(b.started_at)}. ${b.done} of its ${b.total} jobs are done.${why(b) ? ` One went wrong: ${why(b).toLowerCase()}.` : ""}${usual}`;
+  if (!b.finished_at) return `Building ${nowWord()}, for ${since(b.started_at)}. ${b.done} of its ${b.total} jobs are done.${why(b) ? ` One went wrong: ${why(b).toLowerCase()}.` : ""}${usual}`;
   const end = b.result === "passed" ? "Passed" : b.result === "failed" ? `Failed: ${why(b).replace(/^./, (c) => c.toLowerCase())}` : `Stopped, and not because of the package: ${why(b).replace(/^./, (c) => c.toLowerCase())}. It has to be repeated by the team that runs this system`;
   return `${end}, ${ago(b.finished_at)}.${!late(b) ? "" : " The registry has not confirmed the result yet."}`;
 }
@@ -217,54 +224,91 @@ export function start(name, view, draw) {
   ribbon();
   // Following a link starts the page anew. Keep the invented world's start, so that it goes on instead of beginning again.
   const key = `design-${params.state}-${params.builds}`;
-  const lost = params.link === "lost";
+  // The mockup's connection is the browser's: "lost" when it is offline, or when the address says so.
+  // ponytail: the real page's is a WebSocket with a ping, which also notices a server that does not answer.
+  const state = () => (params.link === "lost" || !navigator.onLine ? "lost" : paused ? "paused" : "live");
   let begun = Number(sessionStorage.getItem(key));
-  if (!(Date.now() - begun < 30 * MIN)) sessionStorage.setItem(key, begun = Date.now());
+  // A page opened without a connection shows what was last heard, 4 minutes ago.
+  if (!(Date.now() - begun < 30 * MIN)) sessionStorage.setItem(key, begun = Date.now() - (params.link === "lost" ? 4 * MIN : 0));
   const world = createWorld(params.state, begun, { builds: params.builds === "0" ? 0 : null });
-  const heard = lost ? Date.now() - 4 * MIN : 0;
+  if (params.link === "lost") world.advance(Date.now() - 4 * MIN);
   let paused = false;
+  let shown = null; // the state of the connection that the page shows
   let known = null;
 
   const update = () => {
-    if (!lost) world.advance(Date.now());
-    clock = world.now;
-    const data = JSON.parse(JSON.stringify(view(world, params)));
-    show(draw(data).filter(Boolean));
-    const problems = data.problems?.map((p) => p.id).join();
-    if (known !== null && problems !== undefined && problems !== known) $("announce").textContent = "The list of problems has changed.";
-    known = problems ?? known;
-    freshness();
-  };
-  const freshness = () => {
-    const at = lost ? heard : clock;
-    const state = lost ? "lost" : paused ? "paused" : "live";
-    $("fresh").dataset.state = document.documentElement.dataset.link = state;
-    $("fresh-text").textContent = lost ? `Connection lost. This is how it was at ${hourOf(at)}, ${span(Date.now() - at)} ago. Trying again.`
-      : paused ? `Paused at ${hourOf(at)}.` : `Live, as of ${new Date(at).toLocaleTimeString("en-US", { hourCycle: "h23" })}.`;
-    $("pause").hidden = lost;
+    const link = state();
+    if (link === "live" ? !document.hidden || !shown : link !== shown) {
+      if (link === "live") world.advance(Date.now());
+      clock = world.now;
+      live = link === "live";
+      const data = JSON.parse(JSON.stringify(view(world, params)));
+      show(draw(data).filter(Boolean));
+      document.title = `${document.querySelector("main h1")?.textContent ?? name} · ${name}`;
+      const problems = data.problems?.map((p) => p.id).join();
+      if (known !== null && problems !== undefined && problems !== known) $("announce").textContent = "The list of problems has changed.";
+      known = problems ?? known;
+      if (link === "lost") $("announce").textContent = `Connection lost. The page shows how it was at ${hourOf(clock)}.`;
+      if (shown === "lost" && link !== "lost") $("announce").textContent = "Connected again.";
+      shown = link;
+    }
+    $("fresh").dataset.state = document.documentElement.dataset.link = shown;
+    $("fresh-text").textContent = shown === "lost" ? `Connection lost. This is how it was at ${hourOf(clock)}, ${span(Date.now() - clock)} ago. Trying again.`
+      : shown === "paused" ? `Paused at ${hourOf(clock)}.` : `Live, as of ${new Date(clock).toLocaleTimeString("en-US", { hourCycle: "h23" })}.`;
     $("pause").textContent = paused ? "Go on" : "Pause updates";
   };
-  $("pause").onclick = () => { paused = !paused; if (!paused) update(); freshness(); };
+  $("pause").onclick = () => { paused = !paused; update(); };
   update();
-  document.title = `${document.querySelector("main h1")?.textContent ?? name} · ${name}`;
-  setInterval(() => { if (!paused && !lost && !document.hidden) update(); else freshness(); }, 5000);
+  for (const event of ["online", "offline"]) addEventListener(event, update);
+  document.addEventListener("visibilitychange", update);
+  setInterval(update, 5000);
 }
 
-/** Put the parts on the page, but touch only those that changed, and keep the keyboard where it was. */
+/**
+ * Put the parts on the page by changing the elements that are there, so that the keyboard, an open
+ * "Earlier builds" and a half-typed name stay where they are.
+ */
 function show(parts) {
-  const main = $("main");
-  parts.forEach((part, i) => {
-    const old = main.children[i];
-    if (!old) return main.append(part);
-    const open = [...old.querySelectorAll("details")];
-    part.querySelectorAll("details").forEach((d, n) => (d.open = open[n]?.open ?? d.open));
-    // A part marked with data-keep is made once: someone may be typing in it.
-    if (old.isEqualNode(part) || (part.dataset.keep && part.dataset.keep === old.dataset.keep)) return;
-    const focus = old.contains(document.activeElement) ? document.activeElement.getAttribute("href") : null;
-    old.replaceWith(part);
-    if (focus) part.querySelector(`a[href="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
-  });
-  while (main.children.length > parts.length) main.lastElementChild.remove();
+  const main = $("main"), next = main.cloneNode(false);
+  next.append(...parts);
+  const focused = document.activeElement, around = [];
+  for (let el = focused; main.contains(el); el = el.parentElement) around.push(el);
+  morph(main, next);
+  if (!around.length || document.activeElement === focused) return;
+  // It was moved, which takes the focus away; or it is gone, and the heading of its section is the nearest place.
+  const left = around.find((el) => main.contains(el));
+  const target = left === focused ? focused : (left.closest("section")?.querySelector("h1, h2") ?? main);
+  if (target !== focused) target.setAttribute("tabindex", "-1");
+  target.focus({ preventScroll: true });
+}
+
+/** What an element is about, whatever its place: its key or id, the page a link opens, the package of a row. */
+function identity(node) {
+  if (node.nodeType !== 1) return "text";
+  const link = (el) => el?.getAttribute("href") ?? "";
+  const tag = node.localName;
+  return `${tag} ${node.dataset.key ?? (node.id || node.getAttribute("aria-labelledby")) ?? (tag === "a" ? link(node) : ["li", "tr", "p"].includes(tag) ? `${link(node.querySelector("a"))} ${node.querySelector(".stream")?.textContent ?? ""}` : tag === "section" ? node.className : "")}`;
+}
+function byIdentity(parent) {
+  const seen = new Map();
+  return [...parent.childNodes].map((node) => { const name = identity(node), n = seen.get(name) ?? 0; seen.set(name, n + 1); return [`${name} ${n}`, node]; });
+}
+/** Make `old` equal to `next`. What has the same identity stays the same element. A part with data-keep is made once: someone may be typing in it. */
+function morph(old, next) {
+  if (old.isEqualNode(next) || next.dataset?.keep) return;
+  if (next.nodeType !== 1) { old.data = next.data; return; }
+  for (const { name } of [...old.attributes]) if (!next.hasAttribute(name) && name !== "open" && !(name === "tabindex" && old === document.activeElement)) old.removeAttribute(name);
+  for (const { name, value } of next.attributes) if (old.getAttribute(name) !== value) old.setAttribute(name, value);
+  const had = new Map(byIdentity(old)), wanted = byIdentity(next);
+  const stays = new Set(wanted.map(([name]) => name));
+  for (const [name, node] of had) if (!stays.has(name)) node.remove();
+  let place = old.firstChild;
+  for (const [name, node] of wanted) {
+    const same = had.get(name);
+    if (same) morph(same, node);
+    if (same && same === place) place = place.nextSibling;
+    else old.insertBefore(same ?? node, place);
+  }
 }
 
 /** Says that everything is invented, and switches between the states. Not part of the designs. */
