@@ -1,0 +1,130 @@
+/* What the three designs share, so that they can be compared by their idea. Colors and type are those of today's page (scheduler/public/style.css). */
+:root {
+  color-scheme: light dark;
+  --ground: #f5f8f8; --raised: #ffffff; --ink: #14262d; --soft: #4d626a; --line: #d3dee0; --rest: #7b8f96;
+  --accent: #0b6375; --passed: #24733f; --failed: #b1271b; --running: #1462a8; --lost: #8a5200; --shade: #e6eeef;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #0f191d; --raised: #16242a; --ink: #e0eaec; --soft: #9db1b7; --line: #293b42; --rest: #718990;
+    --accent: #6cc5d6; --passed: #74c98d; --failed: #ff8f82; --running: #7db9f2; --lost: #e8b15a; --shade: #1a2b32;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0 auto; max-width: 81rem; padding: 0 1.5rem 3rem; background: var(--ground); color: var(--ink);
+  font: 1rem/1.45 "Seravek", "Gill Sans Nova", Ubuntu, Calibri, "DejaVu Sans", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums; overflow-wrap: break-word;
+}
+a { color: var(--accent); text-underline-offset: 0.18em; text-decoration-thickness: 1px; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 3px solid var(--running); outline-offset: 2px; border-radius: 2px; }
+h1:focus, main:focus { outline: none; }
+ol, ul, dl, dd, p, h1, h2, h3, table, caption { margin: 0; padding: 0; }
+ol, ul { list-style: none; }
+code { font: 0.9em ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.skip { position: absolute; left: 1rem; top: -4rem; background: var(--raised); padding: 0.5rem 1rem; z-index: 2; }
+.skip:focus { top: 0.5rem; }
+
+.mark { width: 0.95em; height: 0.95em; flex: none; vertical-align: -0.12em; margin-right: 0.4em; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; color: var(--soft); }
+.mark.s-running { fill: currentColor; stroke-width: 1; color: var(--running); }
+.mark.s-queued { stroke-width: 1.8; }
+.mark.s-passed { color: var(--passed); }
+.mark.s-failed { color: var(--failed); }
+.mark.s-stopped, .mark.s-advice, .mark.s-undelivered { color: var(--lost); }
+.mark.s-undelivered { stroke-width: 1.8; }
+
+/* The mockup's own bar, not part of any design */
+#ribbon { margin: 0 calc(50% - 50vw); padding: 0.5rem max(1.5rem, calc(50vw - 39rem)); background: var(--ink); color: var(--ground); font-size: 0.9rem; display: flex; flex-wrap: wrap; gap: 0.2rem 2rem; justify-content: space-between; }
+@media (prefers-color-scheme: dark) { #ribbon { background: #26404a; color: var(--ink); } }
+#ribbon nav { display: flex; flex-wrap: wrap; gap: 0 1rem; }
+#ribbon a { color: inherit; padding: 0.15rem 0; }
+#ribbon a[aria-current] { font-weight: 700; text-decoration: none; border-bottom: 3px solid currentColor; }
+html { overflow-x: clip; }
+
+.masthead { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 1.5rem; padding: 1rem 0 1.4rem; }
+.name { font-weight: 600; }
+.name a { color: inherit; text-decoration: none; }
+.name a:hover { text-decoration: underline; }
+#fresh { color: var(--soft); }
+#fresh button { margin-left: 0.5rem; }
+.lamp { display: inline-block; width: 0.65em; height: 0.65em; margin-right: 0.45em; border: 2px solid var(--soft); border-radius: 50%; }
+[data-state="live"] .lamp { background: var(--passed); border-color: var(--passed); }
+[data-state="paused"] .lamp { border-radius: 0; border-block: 0; }
+#fresh[data-state="lost"] { color: var(--failed); font-weight: 600; flex-basis: 100%; border: 2px solid currentColor; padding: 0.5rem 0.8rem; }
+[data-state="lost"] .lamp { border-color: var(--failed); border-radius: 0; }
+button { font: inherit; color: inherit; background: none; border: 1px solid currentColor; border-radius: 3px; padding: 0.05rem 0.7em; min-height: 1.6rem; cursor: pointer; }
+h1 { font-size: clamp(1.55rem, 3.2vw, 2.15rem); font-weight: 500; line-height: 1.15; letter-spacing: -0.01em; text-wrap: balance; }
+.lead { max-width: 74ch; margin-top: 0.5rem; }
+section { margin-top: 2rem; }
+main > section:first-child { margin-top: 0; }
+h2 { font-size: 1.15rem; font-weight: 600; margin-bottom: 0.5rem; }
+h3 { font-size: 1rem; font-weight: 600; }
+.note, .fine { font-size: 0.875rem; color: var(--soft); }
+.note { max-width: 80ch; margin-top: 0.5rem; }
+.empty { color: var(--soft); padding: 0.4rem 0; }
+.about { color: var(--soft); max-width: 80ch; font-size: 0.95rem; }
+.about p + p { margin-top: 0.3rem; }
+.about strong { color: var(--ink); }
+.crumb { margin-bottom: 0.6rem; }
+
+main > .find { margin-top: 2rem; }
+.find label { display: block; font-weight: 600; margin-bottom: 0.25rem; }
+.find .field { display: flex; gap: 0.5rem; max-width: 26rem; }
+.find input[type="search"] { flex: 1; min-width: 0; font: inherit; color: inherit; background: var(--raised); border: 1px solid var(--rest); border-radius: 3px; padding: 0.35rem 0.6rem; }
+
+.problems { border: 2px solid var(--lost); background: var(--raised); padding: 0.9rem 1.1rem 1rem; }
+.problems ol { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: 0.9rem 2rem; }
+.problems .whose { margin: 0.1rem 0 0.3rem; }
+.problems h3 + p strong { font-weight: 600; }
+
+.legend dl { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 21rem), 1fr)); gap: 0.3rem 2rem; font-size: 0.9rem; }
+.legend dl div { display: grid; grid-template-columns: 9.5rem 1fr; gap: 0.6rem; }
+.legend dd { color: var(--soft); }
+
+.package { font-weight: 600; color: var(--ink); }
+.stream { font-size: 0.8rem; padding: 0 0.4em; border: 1px solid var(--rest); border-radius: 3px; color: var(--soft); white-space: nowrap; }
+.stream.release { border-style: dashed; }
+.result { white-space: nowrap; }
+.commit { max-width: 80ch; color: var(--soft); }
+q { overflow-wrap: anywhere; }
+.names { columns: 15rem; margin-top: 0.8rem; }
+.names a, .pages a { display: inline-block; padding: 0.1rem 0; }
+
+table { border-collapse: collapse; width: 100%; }
+caption { text-align: left; font-weight: 600; padding-bottom: 0.3rem; }
+th { text-align: left; font-weight: inherit; }
+thead th { font-size: 0.875rem; color: var(--soft); vertical-align: bottom; }
+th, td { padding: 0.35rem 1rem 0.35rem 0; border-top: 1px solid var(--line); vertical-align: baseline; }
+thead th { border-top: 0; }
+td:last-child, th:last-child { padding-right: 0; }
+.what .fine { display: block; }
+.n .fine { display: block; }
+.pages { display: flex; flex-wrap: wrap; gap: 0.3rem 1.5rem; margin-top: 0.8rem; align-items: baseline; }
+.list a, .jobs a { display: inline-block; min-height: 1.5rem; }
+
+footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--line); color: var(--soft); font-size: 0.9rem; max-width: 80ch; }
+footer p + p { margin-top: 0.4rem; }
+
+@media (max-width: 40rem) {
+  body { padding-inline: 1rem; }
+  #ribbon { padding-inline: 1rem; }
+  /* Tables become one block per row: the row's name, then its values side by side */
+  .list thead, .jobs thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .list tr, .jobs tr { display: grid; grid-template-columns: 1fr auto; gap: 0 1rem; padding: 0.4rem 0; border-top: 1px solid var(--line); }
+  .list tr > *, .jobs tr > * { border: 0; padding: 0; }
+  .list th, .jobs th { grid-column: 1 / -1; }
+  .list td:nth-child(3), .jobs td.n { font-size: 0.875rem; color: var(--soft); }
+  .list td:nth-child(2) { grid-row: 2 / 4; }
+  .list td:nth-child(n + 3) { text-align: right; }
+  .jobs th { grid-column: 1; }
+  .jobs td:last-child { grid-column: 2; grid-row: 1; text-align: right; }
+  .jobs tr td.none { display: none; }
+  .jobs td.what { grid-column: 1 / -1; }
+  .jobs td.n { grid-column: 1; grid-row: 3; justify-self: start; }
+  .jobs td.n ~ td.n { grid-column: 2; justify-self: end; text-align: right; }
+  .jobs td.n[data-label]::before { content: attr(data-label) " "; }
+  .legend dl div { grid-template-columns: 8.5rem 1fr; }
+}

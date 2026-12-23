@@ -1,0 +1,48 @@
+/* Design A: a square is a machine. */
+i { display: inline-block; width: 0.7rem; height: 0.7rem; box-sizing: border-box; }
+.lanes i { width: 0.8rem; height: 0.8rem; }
+i[data-package] { cursor: pointer; }
+.busy { background: var(--accent); }
+.slow { background: linear-gradient(135deg, var(--lost) 50%, transparent 50%); border: 1.5px solid var(--lost); }
+.free { border: 1px solid var(--rest); }
+.waits { border: 2px solid var(--running); border-radius: 50%; }
+.gone { border: 1px solid var(--failed); background: linear-gradient(to top right, transparent 44%, var(--failed) 44% 56%, transparent 56%); }
+.field { display: flex; flex-wrap: wrap; gap: 2px; align-content: start; }
+
+.intro { display: grid; grid-template-columns: minmax(0, 1fr) 24rem; gap: 1rem 3rem; align-items: start; margin-top: 1.2rem; }
+.lane { display: grid; grid-template-columns: 14rem minmax(0, 1fr) 17rem; gap: 0.6rem 2rem; padding: 0.9rem 0 1rem; border-top: 1px solid var(--line); }
+.lane.macos { background: var(--raised); border: 1px solid var(--rest); padding-inline: 1rem; margin: 0 -1rem; }
+.lane.windows { border-top: 0; }
+.lane.free { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); background: none; width: auto; height: auto; border-inline: 0; }
+.lane h3 { font-size: 1.05rem; }
+.big { font-size: 1.5rem; line-height: 1.2; }
+.big span { font-size: 1rem; }
+.line .field { margin: 0.25rem 0 0.35rem; }
+.legend i, .note i, .list i { margin-right: 0.4em; vertical-align: -0.06em; }
+
+.next { columns: 16rem; margin: 0.8rem 0 0.4rem; column-gap: 2rem; }
+.next li { padding: 0.15rem 0; break-inside: avoid; }
+.days { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: 1rem 2rem; }
+figure { margin: 0; }
+figcaption { font-size: 0.9rem; min-height: 2.8em; }
+.chart { position: relative; margin-top: 0.3rem; }
+.chart svg { display: block; width: 100%; height: 4rem; border-bottom: 1px solid var(--rest); border-top: 1px dotted var(--rest); }
+.chart .top { position: absolute; left: 0; top: 0; line-height: 1.2; background: var(--ground); padding-right: 0.3rem; }
+.at-work { fill: var(--accent); }
+.in-line { fill: var(--rest); }
+.ends { display: flex; justify-content: space-between; }
+.note i.waits { border-radius: 0; background: var(--rest); border: 0; }
+
+.tallies { display: flex; flex-wrap: wrap; gap: 0.3rem 1.6rem; margin: 0.3rem 0 0.8rem; }
+.tallies a { display: inline-block; padding: 0.1rem 0; }
+.tallies a[aria-current] { color: var(--ink); font-weight: 600; text-decoration: none; border-bottom: 3px solid var(--accent); }
+.answer { font-size: 1.1rem; max-width: 74ch; }
+.answer strong { font-weight: 600; }
+.answer + .commit { margin-bottom: 1rem; }
+
+@media (max-width: 60rem) {
+  .intro { grid-template-columns: minmax(0, 1fr); }
+  .lane { grid-template-columns: minmax(0, 1fr); }
+  figcaption { min-height: 0; }
+}
+@media (max-width: 40rem) { .lane.macos { margin: 0; padding-inline: 0.7rem; } }

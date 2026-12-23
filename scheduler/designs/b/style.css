@@ -1,0 +1,55 @@
+/* Design B: an index, as at the end of a book. */
+.hello { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 0.8rem 3rem; }
+.hello h1 { font-size: clamp(1.8rem, 4.5vw, 2.9rem); }
+.search { margin-top: 1.4rem; padding: 1.1rem 0 1rem; border-block: 2px solid var(--ink); }
+.search .field { max-width: 46rem; }
+.search input[type="search"] { font-size: 1.35rem; padding: 0.5rem 0.8rem; border: 2px solid var(--accent); }
+.search button { padding-inline: 1.4rem; border-color: var(--accent); background: var(--accent); color: var(--ground); font-weight: 600; }
+.search #found { margin-top: 0.4rem; }
+.search .names:empty { display: none; }
+.pulse { margin-top: 1rem; }
+.pulse + .problems { margin-top: 1.2rem; }
+
+.with-rail { display: grid; grid-template-columns: 17rem minmax(0, 1fr); gap: 0 3rem; margin-top: 1.8rem; align-items: start; }
+.with-rail section:first-child { margin-top: 0; }
+.rail { background: var(--shade); padding: 0.9rem 1rem 1rem; }
+@media (min-height: 52rem) { .rail { position: sticky; top: 1rem; } }
+.rail h2 { font-size: 0.95rem; margin: 0 0 0.2rem; }
+.rail ul + h2 { margin-top: 1rem; }
+.rail li { padding: 0.3rem 0; border-top: 1px solid var(--line); }
+.rail a { display: flex; justify-content: space-between; color: var(--ink); padding: 0.05rem 0; }
+.rail a:not(:hover) { text-decoration-color: var(--rest); }
+.rail a[aria-current] { font-weight: 700; text-decoration: none; box-shadow: -1rem 0 0 var(--shade), -1.3rem 0 0 var(--accent); }
+.rail .fine { line-height: 1.3; }
+
+.index { columns: 16.5rem; column-gap: 2rem; margin: 0.6rem 0 0.5rem; }
+.index li { display: flex; align-items: baseline; padding: 0.12rem 0; border-bottom: 1px solid var(--line); break-inside: avoid; }
+.index .mark { position: relative; top: 0.1em; }
+.index .who { flex: 1; min-width: 0; }
+.index .fine { white-space: nowrap; margin-left: 0.5rem; }
+.index .package { font-weight: 500; text-decoration-color: var(--rest); }
+.index .stream { font-size: 0.75rem; }
+.choices, .short { display: flex; flex-wrap: wrap; gap: 0.2rem 1.5rem; margin: 0.6rem 0 0.8rem; }
+.choices a { display: inline-block; padding: 0.1rem 0; }
+.choices a[aria-current], .letters a[aria-current] { color: var(--ink); font-weight: 700; text-decoration: none; border-bottom: 3px solid var(--accent); }
+.letters { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.8rem; }
+.letters a { min-width: 1.9rem; text-align: center; padding: 0.15rem 0; }
+
+.short { font-size: 1.1rem; }
+.answer { font-size: 1.1rem; max-width: 74ch; }
+.answer strong { font-weight: 600; }
+.stream-part { border-top: 1px solid var(--rest); padding-top: 1rem; }
+.steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: 0.6rem 1.5rem; margin: 1rem 0 1.2rem; }
+.steps dt { font-size: 0.875rem; color: var(--soft); }
+details { margin-top: 1rem; }
+summary { cursor: pointer; padding: 0.15rem 0; }
+.before li { padding: 0.25rem 0; }
+
+@media (max-width: 60rem) {
+  .hello { grid-template-columns: minmax(0, 1fr); }
+  .with-rail { grid-template-columns: minmax(0, 1fr); gap: 1.6rem; }
+  .rail { columns: 15rem; column-gap: 2rem; position: static; }
+  .rail h2 { break-after: avoid; }
+  .rail li { break-inside: avoid; }
+}
+@media (max-width: 40rem) { .search button { padding-inline: 0.9rem; } .short { gap: 0.2rem; flex-direction: column; } }

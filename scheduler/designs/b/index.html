@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'">
+  <title>Bioconductor trial builds: packages</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="../base.css">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to the content</a>
+  <aside id="ribbon" aria-label="About this mockup"></aside>
+  <header class="masthead">
+    <p class="name"><a id="home" href="./">Bioconductor trial builds</a></p>
+    <p id="fresh"><span class="lamp" aria-hidden="true"></span><span id="fresh-text">Connecting</span> <button id="pause" type="button">Pause updates</button></p>
+  </header>
+  <main id="main" tabindex="-1"></main>
+  <footer>
+    <p>A build starts by itself when a package gets a new commit. Commits are looked for every 5 minutes. Each commit is built once: a failure is not repeated by itself, but the team that runs this system can repeat it.</p>
+    <p>Read-only: nothing on this page can start or stop a build.</p>
+  </footer>
+  <p class="visually-hidden" role="status" id="announce"></p>
+  <noscript><p>This page needs JavaScript.</p></noscript>
+</body>
+</html>
