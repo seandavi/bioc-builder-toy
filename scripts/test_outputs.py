@@ -73,13 +73,13 @@ CHECKED = {"demo_1.0.zip": b"PK", "pkgdata.txt": b"x", "demo.Rcheck/00check.log"
            "demo.Rcheck/demo-Ex.Rout": b"> 1\n"}
 check = lambda files, **kwargs: run({1: 10}, {1: b"log"}, {10: zipped(files)}, **kwargs)
 
-# the log of every job of this attempt, and the check output of those with any, by file name
-got, printed = run({1: None, 2: 10, 3: 11, 4: 12, 101: 11}, {1: b"resolve", 2: b"\x1b[31mred", 3: b"windows", 4: b"checks", 101: b"earlier"},
+# the log of every job, inherited ones (101) too, and the check output of those with any, by file name
+got, printed = run({1: None, 2: 10, 3: 11, 4: 12, 101: 13}, {1: b"resolve", 2: b"\x1b[31mred", 3: b"windows", 4: b"checks", 101: b"earlier"},
                    {10: zipped({"demo_1.0.tar.gz": b"x", "build.log": b"built"}), 11: zipped(CHECKED),
-                    12: zipped({"00BiocCheck.log": b"bioc", "00BiocCheck.json": b"{}", "output.log": b""})})
+                    12: zipped({"00BiocCheck.log": b"bioc", "00BiocCheck.json": b"{}", "output.log": b""}), 13: zipped({"build.log": b"built earlier"})})
 texts = {k: json.loads(v) for k, v in got.items() if ".check." in k}
-assert {k: v for k, v in got.items() if ".log." in k} == {"1.log.gz": b"resolve", "2.log.gz": b"\x1b[31mred", "3.log.gz": b"windows", "4.log.gz": b"checks"}
-assert texts == {"2.check.gz": {"build.log": "built"}, "4.check.gz": {"00BiocCheck.log": "bioc"}, "3.check.gz": {
+assert {k: v for k, v in got.items() if ".log." in k} == {"1.log.gz": b"resolve", "2.log.gz": b"\x1b[31mred", "3.log.gz": b"windows", "4.log.gz": b"checks", "101.log.gz": b"earlier"}
+assert texts == {"2.check.gz": {"build.log": "built"}, "4.check.gz": {"00BiocCheck.log": "bioc"}, "101.check.gz": {"build.log": "built earlier"}, "3.check.gz": {
     "00check.log": "* checking ‘demo’ ... OK", "00install.out": "\x1b[1minstalled", "testthat.Rout.fail": "latin1 �", "demo-Ex.Rout": "> 1\n"}}
 assert printed == ""
 assert check({"demo_1.0.tar.gz": b"x", "pkgdata.txt": b"x"}) == ({"1.log.gz": b"log"}, ""), "no check output is nothing to warn about"

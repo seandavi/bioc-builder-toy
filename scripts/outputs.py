@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Stage the log and the check output of every job that ran in this attempt, for push.py to send.
+"""Stage the log and the check output of every job in the build record, for push.py to send.
 
 Usage: GH_TOKEN=... outputs.py OUT
 
-Reads OUT/record.json, which record.py wrote, and writes, for each of its jobs that is not inherited:
+Reads OUT/record.json, which record.py wrote, and writes, for each of its jobs:
 
     OUT/outputs/<job_id>.log.gz      the job's log, as GitHub's API gives it
     OUT/outputs/<job_id>.check.gz    JSON, file name -> text, of the files in the job's artifact that
                                      CHECK names; not written for a job that has none
+
+Inherited jobs, which ran in an earlier attempt, are among them: that attempt's push may have failed.
+GitHub serves their logs under the ids they have in this attempt, and artifacts belong to the whole run.
 
 These are for people to read and nothing depends on them, so whatever is missing or wrong is a warning
 and the rest goes on. Text over the registry's limits (seandavi/bioc-infrastructure#384) loses its
@@ -119,8 +122,6 @@ def main(out):
     directory = Path(out, "outputs")
     directory.mkdir()
     for job in rec["jobs"]:
-        if job["inherited"]:  # sent with the attempt it ran in
-            continue
         for kind, get in (("log", log), ("check", check)):
             try:
                 if data := get(api, job):

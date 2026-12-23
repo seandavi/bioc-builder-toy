@@ -20,7 +20,7 @@ and retries. A push that ends without a receipt exits with status 1.
 Once there is a receipt, the logs and check output go out in what is left of that time, at most
 OUTPUTS_DEADLINE (seandavi/bioc-infrastructure#384):
 
-    PUT  $REGISTRY/v1/builds/{id}/jobs/{job_id}/log      each job of this attempt, gzipped
+    PUT  $REGISTRY/v1/builds/{id}/jobs/{job_id}/log      each job of the record, gzipped
     PUT  $REGISTRY/v1/builds/{id}/jobs/{job_id}/check    the same, for a job that has any
     POST again                                           the receipt, with what is missing now
 
@@ -175,7 +175,7 @@ def push_outputs(registry, record, directory, outputs, build, bearer=oidc_token)
         return build
     root = Path(outputs).resolve()
     for job in json.loads(Path(record).read_bytes())["jobs"]:
-        for kind in ("log", "check") if not job["inherited"] else ():
+        for kind in ("log", "check"):
             path = root / f"{job['job_id']}.{kind}.gz"
             if path.resolve() != path or not path.is_file():
                 if kind == "log":  # not every job has check output

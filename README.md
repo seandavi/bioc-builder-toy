@@ -122,8 +122,7 @@ the run, fails with the reason: a refusal, an answer about another build, a file
 the record, or no success within 20 minutes.
 
 - To push again, re-run the `summary` job, not `push`: a token can push only its own attempt, and
-  `summary` writes the new attempt's record. Jobs that did not run again are inherited in it, so their
-  logs and check output are not sent with it.
+  `summary` writes the new attempt's record. Every job's logs and check output go with it again.
 - The registry accepts builds from this workflow on `main` only.
 - Only runs of `main` push. The job uses the environment `registry-push`, which is limited to `main`
   and which the registry requires in the token. No other job may use it.
@@ -133,9 +132,9 @@ the record, or no success within 20 minutes.
 ### Logs and check output
 
 GitHub deletes a run's logs and artifacts after a while, so the registry gets a copy of what people read
-([bioc-infrastructure#384](https://github.com/seandavi/bioc-infrastructure/issues/384)). For every job of
-the attempt except `summary` and `push`, failed ones included, `scripts/outputs.py` puts in artifact
-`delivery`:
+([bioc-infrastructure#384](https://github.com/seandavi/bioc-infrastructure/issues/384)). For every job in
+the record (all but `summary` and `push`), failed and inherited ones included, `scripts/outputs.py` puts in
+artifact `delivery`:
 
 - `outputs/<job id>.log.gz`: the job's log;
 - `outputs/<job id>.check.gz`: a JSON object, file name to text, of the `00check.log`, `00install.out`,

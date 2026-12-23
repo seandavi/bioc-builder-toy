@@ -83,7 +83,7 @@ class Registry(BaseHTTPRequestHandler):
             return self.answer(200, {"id": s.id, "status": "incomplete" if missing else "stored",
                                      "missing": missing, "trust": "report", "reasons": ["a trial", *s.padding],
                                      **({"outputs_missing": [{"job_id": j["job_id"], "kind": "log"} for j in rec["jobs"]
-                                                             if not j["inherited"] and f"{j['job_id']}/log" not in s.outputs]}
+                                                             if f"{j['job_id']}/log" not in s.outputs]}
                                         if s.takes_outputs else {})})
         if output and s.takes_outputs:
             assert self.headers["content-type"] == "application/gzip"
@@ -217,13 +217,13 @@ push.DEADLINE = 60
 code, _, _, out = run(faults=[("POST", 422, "bad\n::add-mask::x")])
 assert code == 1 and "\n::add-mask" not in out and "bad ::add-mask::x" in out
 
-# logs and check output: after the package files, for the jobs of this attempt, and the receipt kept
+# logs and check output: after the package files, for every job, inherited ones too, and the receipt kept
 # is the one from after them; a failed build's are sent too
-SENT = {"1/log": b"resolved", "2/log": b"built", "2/check": b"{}"}
+SENT = {"1/log": b"resolved", "2/log": b"built", "2/check": b"{}", "3/log": b"an earlier attempt's"}
 for rec in (OK, FAILED_BUILD):
     code, receipt, s, out = run({**rec, "jobs": JOBS}, outputs=OUTPUTS, takes_outputs=True)
     assert (code, s.outputs, receipt["outputs_missing"]) == (0, SENT, []) and "::warning::" not in out, out
-    assert methods(s) == [*(["POST", "PUT", "PUT"] if rec is OK else []), "POST", "PUT", "PUT", "PUT", "POST"]
+    assert methods(s) == [*(["POST", "PUT", "PUT"] if rec is OK else []), "POST", *["PUT"] * 4, "POST"]
 code, receipt, s, out = run({**OK, "jobs": JOBS}, outputs=OUTPUTS)
 assert (code, receipt["status"], methods(s)) == (0, "stored", ["POST", "PUT", "PUT", "POST"]), "a registry that does not know them"
 assert out.count("::warning::") == 1 and "does not take logs" in out
@@ -231,11 +231,11 @@ assert out.count("::warning::") == 1 and "does not take logs" in out
 # trouble with them is only a warning: refused, always failing, none staged, or not a plain file
 for fault, tries in ((404, 1), (413, 1), (500, push.OUTPUT_TRIES)):
     code, receipt, s, out = run({**OK, "jobs": JOBS}, outputs=OUTPUTS, takes_outputs=True, output_fault=fault)
-    assert (code, len(receipt["outputs_missing"]), out.count("::warning::")) == (0, 2, 3) and f"HTTP {fault}" in out, out
-    assert len([c for c in s.calls if "/jobs/" in c[1]]) == 3 * tries and "\n::add-mask" not in out
+    assert (code, len(receipt["outputs_missing"]), out.count("::warning::")) == (0, 3, 4) and f"HTTP {fault}" in out, out
+    assert len([c for c in s.calls if "/jobs/" in c[1]]) == 4 * tries and "\n::add-mask" not in out
 for outputs in (None, {}):
     code, receipt, s, out = run({**OK, "jobs": JOBS}, outputs=outputs, takes_outputs=True)
-    assert (code, s.outputs, out.count("there is no log")) == (0, {}, 2), out
+    assert (code, s.outputs, out.count("there is no log")) == (0, {}, 3), out
 def linked(files):
     (files / "outputs" / "2.log.gz").symlink_to(files / "record.json")
 code, _, s, out = run({**OK, "jobs": JOBS}, outputs={"1.log.gz": b"resolved"}, takes_outputs=True, prepare=linked)
@@ -249,6 +249,6 @@ push.push_outputs = push_outputs
 for push.DEADLINE, push.OUTPUTS_DEADLINE, slow in ((60, 0.3, "outputs"), (1, 60, "outputs"), (60, 0.3, "fifth token")):
     started = time.monotonic()
     code, receipt, s, out = run({**OK, "jobs": JOBS}, outputs=OUTPUTS, takes_outputs=True, slow=slow)
-    assert (code, receipt["status"], len(receipt["outputs_missing"])) == (0, "stored", 2) and "no time left" in out, out
+    assert (code, receipt["status"], len(receipt["outputs_missing"])) == (0, "stored", 3) and "no time left" in out, out
     assert time.monotonic() - started < 5 and len([c for c in s.calls if "/jobs/" in c[1]]) == (slow == "outputs"), "nothing is tried after that"
 print("ok")
