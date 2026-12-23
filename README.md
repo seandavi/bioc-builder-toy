@@ -6,7 +6,8 @@ to install dependencies, build and check, without a universe or r-universe's dep
 
 One dispatch builds one commit on the one R version its Bioconductor branch uses, and pushes the
 finished build to the Bioconductor registry. Everything stays as run artifacts too (`package-*`,
-`bioc-checks`, `record`, `receipt`).
+`bioc-checks`, `record`, `receipt`, `outputs-receipt`). Two more, `delivery` and `outputs`, hold copies for
+the `push` job and are kept a day.
 
 ## Jobs
 
@@ -134,21 +135,25 @@ the record, or no success within 20 minutes.
 GitHub deletes a run's logs and artifacts after a while, so the registry gets a copy of what people read
 ([bioc-infrastructure#384](https://github.com/seandavi/bioc-infrastructure/issues/384)). For every job in
 the record (all but `summary` and `push`), failed and inherited ones included, `scripts/outputs.py` puts in
-artifact `delivery`:
+artifact `outputs`:
 
-- `outputs/<job id>.log.gz`: the job's log;
-- `outputs/<job id>.check.gz`: a JSON object, file name to text, of the `00check.log`, `00install.out`,
+- `<job id>.log.gz`: the job's log;
+- `<job id>.check.gz`: a JSON object, file name to text, of the `00check.log`, `00install.out`,
   `*.Rout`, `*.fail`, `00BiocCheck.log` and `build.log` in the job's artifact. A job with none has no
   such file.
 
 Longer text loses its middle, and a line in it says how many bytes. The limits are 50 MB for a gzipped log
 (and 250 MB before gzip), 4 MB for a check file and 16 MB for all of a job's.
 
-`push` sends them once the build is stored, so they take no time from the package files: at most 5 minutes,
-within the 20 for everything. The receipt's `outputs_missing` lists the logs the registry still lacks.
-Whatever goes wrong with a log or check output is a warning. It changes neither the record nor the result of
-`summary` or `push`. A registry whose receipt has no `outputs_missing` does not take them yet: `push` warns
-once and sends none.
+They never hold up the package files. `summary` collects them after it has uploaded `delivery`, and `push`
+downloads and sends them, in at most 5 minutes, after it has uploaded `receipt`. Each of these steps may fail
+or run out of time, and the run still ends green with its receipt. What would leave less than 2 GB of the
+runner's disk free is not collected.
+
+`receipt` is from before they are sent, so its `outputs_missing` lists every log. Artifact `outputs-receipt`
+is the registry's answer after them, and lists the logs it still lacks. There is none if the sending was cut
+short. A registry whose receipt has no `outputs_missing` does not take logs yet: `push` warns once and sends
+none.
 
 ## Trust
 
@@ -171,7 +176,8 @@ is that **one package cannot affect another package's build**. So:
 - Logs and check output are the package's own text, passed on for people to read. `scripts/outputs.py` reads
   the files out of the zip by the same rules, up to a limit, and unpacks nothing to disk. No decision
   depends on them.
-- `push` gets those copies (artifact `delivery`, kept a day), not the package jobs' artifacts.
+- `push` gets those copies (artifacts `delivery` and `outputs`, by the ids `summary` gives), not the package
+  jobs' artifacts.
 - No job restores or saves a cache, since a package could change what a later build restores.
 
 What this does not check: **a verdict is the package job's own claim**, as it is on r-universe. Package

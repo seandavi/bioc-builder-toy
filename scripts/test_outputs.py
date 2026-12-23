@@ -11,6 +11,7 @@ import stat
 import tempfile
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import outputs
 import record
@@ -38,8 +39,10 @@ def zipped(files, compression=zipfile.ZIP_DEFLATED):
     return buf.getvalue()
 
 
-def run(jobs, logs={}, zips={}, size=None, spoil=False):
-    """Stages the outputs of jobs {id: artifact id or None}. Returns (file name -> text, printed)."""
+def run(jobs, logs={}, zips={}, size=None, spoil=False, free=1 << 40):
+    """Stages the outputs of jobs {id: artifact id or None}, with `free` bytes left on the disk.
+    Returns (file name -> text, printed)."""
+    outputs.shutil.disk_usage = lambda path: SimpleNamespace(free=free)
     digest = lambda b: f"sha256:{hashlib.sha256(b).hexdigest()}"
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -51,20 +54,18 @@ def run(jobs, logs={}, zips={}, size=None, spoil=False):
             (tmp / f"zip-{id}").write_bytes(z + b"x" * spoil)
             (tmp / f"listed-{id}").write_text(json.dumps({"id": id, "size_in_bytes": size or len(z), "digest": digest(z)}))
         os.environ.update(FAKE=str(tmp), PATH=f"{tmp}:{PATH}")
-        out = tmp / "out"
-        out.mkdir()
+        out = tmp / "outputs"
         rec = json.dumps({"builder": {"gh_repo": "o/toy"}, "jobs": [
             {"job_id": id, "name": f"job {id}", "inherited": id > 100,
              "artifact": a and {"id": a, "digest": digest(zips.get(a, b""))}} for id, a in jobs.items()]})
-        (out / "record.json").write_text(rec)
+        (tmp / "record.json").write_text(rec)
         printed = io.StringIO()
         with contextlib.redirect_stdout(printed):
-            outputs.main(out)
-        assert (out / "record.json").read_text() == rec, "the record stays as it is"
-        assert {p.name for p in out.iterdir()} == {"record.json", "outputs"}
+            outputs.main(tmp / "record.json", out)
+        assert (tmp / "record.json").read_text() == rec, "the record stays as it is"
         lines = printed.getvalue().splitlines()
         assert all(line.startswith("::warning::") for line in lines), "one line each, whatever a package named its files"
-        return {p.name: gzip.decompress(p.read_bytes()) for p in (out / "outputs").iterdir()}, printed.getvalue()
+        return {p.name: gzip.decompress(p.read_bytes()) for p in out.iterdir()}, printed.getvalue()
 
 
 PATH = os.environ["PATH"]
@@ -103,6 +104,25 @@ assert "too large" in check(CHECKED, size=record.MAX_BYTES + 1)[1]
 kept, outputs.MAX_BYTES = outputs.MAX_BYTES, 1000
 assert "too much text" in check({"build.log": b"x" * 1001})[1]
 outputs.MAX_BYTES = kept
+
+# a disk that fills up: half a file is removed at once, and the next one is still tried
+write_bytes, left = Path.write_bytes, []
+def full(path, data):
+    if path.name != "part":
+        return write_bytes(path, data)
+    left.append(path.exists())
+    write_bytes(path, data[:5])
+    raise OSError(28, "No space left on device")
+Path.write_bytes = full
+got, printed = run({1: 10}, {1: b"log"}, {10: zipped(CHECKED)})
+Path.write_bytes = write_bytes
+assert (got, left, printed.count("No space left")) == ({}, [False, False], 2), printed
+# and the reserve is not used: not for a log, not for a zip to download, whatever would come of it
+got, printed = check(CHECKED, free=outputs.RESERVE)
+assert got == {} and printed.count("nearly full") == 2, printed
+got, printed = check(CHECKED, free=outputs.RESERVE + 100_000, size=100_001)
+assert set(got) == {"1.log.gz"} and printed.count("nearly full") == 1, printed
+assert set(check(CHECKED, free=outputs.RESERVE + 100_000)[0]) == {"1.log.gz", "1.check.gz"}
 
 # too long: the start and the end stay, and a line says how much went
 for size, piece in ((1001, 1), (5000, 7), (3_000_000, 1 << 20)):
