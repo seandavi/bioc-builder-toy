@@ -63,9 +63,6 @@ const JUDGE_AFTER = MINUTE;
 /** A run whose jobs GitHub has not listed in full by then has the result "unknown". */
 const JUDGE_BY = DAY;
 
-/** The trial's limit on what may be dispatched at all. */
-export const MAX_BUILD_LIST = 40;
-
 // History is kept for a year, and never more rows than this. build_keys, which prevents repeated
 // builds, is separate and never pruned.
 const KEEP = 365 * DAY;
@@ -75,8 +72,8 @@ export interface Deps {
   sql: Sql;
   fetch: (url: string, init?: RequestInit) => Promise<Response>;
   now: () => number;
-  /** scheduler/build-list.json: the only packages that may be dispatched, MAX_BUILD_LIST at most. */
-  buildList: string[];
+  /** scheduler/skip-list.json: packages that are watched and never built. Every other one in the manifest is. */
+  skipList: string[];
   githubToken?: string | undefined;
   /** Something a dashboard shows has changed. */
   changed?: () => void;
@@ -176,20 +173,15 @@ async function pool<T>(items: T[], size: number, work: (item: T) => Promise<void
 export class SchedulerCore {
   private sql: Sql;
   private deps: Deps;
-  private buildList: Set<string>;
-  /** Why nothing may be dispatched, if the build list is not acceptable. */
-  private listProblem: string | null = null;
+  private skipList: Set<string>;
   private lock: Promise<unknown> = Promise.resolve();
 
   constructor(deps: Deps) {
     this.deps = deps;
     this.sql = deps.sql;
-    this.buildList = new Set(deps.buildList.filter(isPackageName));
-    if (this.buildList.size > MAX_BUILD_LIST) {
-      this.listProblem = `build-list.json names ${this.buildList.size} packages and the limit is ${MAX_BUILD_LIST}: nothing is dispatched.`;
-    }
+    this.skipList = new Set(deps.skipList);
     migrate(this.sql);
-    // A deploy may have taken packages off the build list.
+    // A deploy may have put packages on the skip list.
     this.supersedeStale();
   }
 
@@ -205,6 +197,10 @@ export class SchedulerCore {
 
   get settings(): Settings {
     return { ...DEFAULTS, ...this.get<Partial<Settings>>("settings") };
+  }
+  /** Whether this package may be built at all: it is in Bioconductor's software manifest and not on the skip list. */
+  private builds(pkg: string): boolean {
+    return !this.skipList.has(pkg) && this.sql("SELECT 1 FROM packages WHERE package = ?", pkg).length === 1;
   }
   branch(stream: Stream, settings = this.settings): string {
     return stream === "devel" ? "devel" : `RELEASE_${settings.versions.release.replace(".", "_")}`;
@@ -576,7 +572,7 @@ export class SchedulerCore {
     const dropped = this.supersedeStale(pkg, stream);
     const about: Wanted = { package: pkg, stream, branch, sha: head.sha, epoch, reason, ...(signal && { signal }) };
     const sent = this.sql("SELECT 1 FROM build_keys WHERE package = ? AND branch = ? AND sha = ? AND epoch = ? AND claim = 'auto'", pkg, branch, head.sha, epoch).length;
-    if (settings.mode === "dry-run" || !this.buildList.has(pkg)) {
+    if (settings.mode === "dry-run" || !this.builds(pkg)) {
       // Recorded only if live mode would build it: not a key that was built before, nor one already recorded.
       if (!sent && this.claim(about, "would")) this.log("would-build", about);
     }
@@ -607,7 +603,7 @@ export class SchedulerCore {
     const settings = this.settings;
     const branch = this.branch(att.stream, settings);
     if (att.branch !== branch) return `the ${att.stream} branch is now ${branch}`;
-    if (!this.buildList.has(att.package)) return "no longer on the build list";
+    if (!this.builds(att.package)) return "on the skip list, or no longer in the manifest";
     const head = this.sql("SELECT sha FROM heads WHERE package = ? AND branch = ?", att.package, branch)[0]?.sha as string | undefined;
     if (head !== att.sha) return head ? `the branch is now at ${head.slice(0, 8)}` : "the branch head is not known";
     if (att.epoch !== settings.epoch[att.stream]) return `the epoch is now ${settings.epoch[att.stream]}`;
@@ -637,7 +633,7 @@ export class SchedulerCore {
    */
   private nextToDispatch(): Attempt | null {
     const { mode, paused, max_active } = this.settings;
-    if (mode !== "live" || this.listProblem || !this.deps.githubToken || this.hold() || this.activeCount() >= max_active) return null;
+    if (mode !== "live" || !this.deps.githubToken || this.hold() || this.activeCount() >= max_active) return null;
     return (this.sql(
       `SELECT * FROM attempts q WHERE state = 'queued' AND coalesce(next_check, 0) <= ? ${paused ? "AND reason = 'manual'" : ""}
          AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.package = q.package AND a.branch = q.branch AND a.state IN ('dispatching', 'review', 'running'))
@@ -955,7 +951,6 @@ export class SchedulerCore {
     if (change.mode !== undefined) {
       if (change.mode !== "dry-run" && change.mode !== "live") throw new Refused(400, 'mode is "dry-run" or "live"');
       if (change.mode === "live" && !this.deps.githubToken) throw new Refused(409, "live mode needs the secret GITHUB_DISPATCH_TOKEN");
-      if (change.mode === "live" && this.listProblem) throw new Refused(409, this.listProblem);
       next.mode = change.mode;
       said.push(`mode ${change.mode}`);
     }
@@ -1005,7 +1000,7 @@ export class SchedulerCore {
       const next = this.settings;
       if (next.mode === "live") {
         const affected = this.sql(`SELECT p.package FROM packages p JOIN heads h ON h.package = p.package AND h.branch = ? WHERE p.${stream} = 1`, this.branch(stream))
-          .filter((r) => this.buildList.has(r.package)).length;
+          .filter((r) => this.builds(r.package)).length;
         if (confirm !== affected) throw new Refused(409, `this starts ${affected} builds; to go ahead, send {"stream": "${stream}", "confirm": ${affected}}`);
       }
       next.epoch = { ...next.epoch, [stream]: next.epoch[stream] + 1 };
@@ -1023,7 +1018,7 @@ export class SchedulerCore {
    */
   buildNow(pkg: unknown, stream: unknown): Promise<{ sha: string; id: string | null }> {
     if (stream !== "devel" && stream !== "release") throw new Refused(400, "stream is devel or release");
-    if (!isPackageName(pkg) || !this.buildList.has(pkg)) throw new Refused(403, "only packages in build-list.json can be built");
+    if (!isPackageName(pkg) || !this.builds(pkg)) throw new Refused(403, "only packages in the software manifest and not in skip-list.json can be built");
     return this.exclusive(async () => {
       let sha: string | undefined;
       try {
@@ -1083,7 +1078,6 @@ export class SchedulerCore {
     if (published && STREAMS.some((s) => published[s] !== settings.versions[s])) {
       alerts.push(`bioconductor.org now says release ${published.release} and devel ${published.devel}; the scheduler still uses ${settings.versions.release} and ${settings.versions.devel}.`);
     }
-    if (this.listProblem) alerts.push(this.listProblem);
     if (settings.mode === "live" && !this.deps.githubToken) alerts.push("Live mode, but there is no GitHub token: nothing can be dispatched.");
     const hold = this.hold();
     if (hold) alerts.push(`Nothing is asked of GitHub until ${new Date(hold.until).toISOString().slice(11, 16)} UTC: ${hold.message}`);
@@ -1125,7 +1119,7 @@ export class SchedulerCore {
         sweep: sweep && { started_at: sweep.started_at, checked: sweep.checked, total: sweep.total, deferred: sweep.deferred.length },
         last_sweep: last && { started_at: last.started_at, finished_at: last.finished_at, checked: last.checked, total: last.total, found: last.found, missing: last.missing, unread: last.unread.length },
         next_sweep: this.get<number>("next_sweep"),
-        watching: count("packages"), build_list: this.buildList.size,
+        watching: count("packages"), skipped: this.skipList.size,
         alerts: this.alerts(settings),
       },
       today: {
@@ -1153,7 +1147,7 @@ export class SchedulerCore {
       would_build: this.sql("SELECT * FROM decisions WHERE kind = 'would-build' ORDER BY at DESC, id DESC LIMIT 30"),
       recent: attempts("state = 'finished' ORDER BY finished_at DESC LIMIT 25").map(withCells),
       commits: this.sql("SELECT * FROM commits WHERE is_head = 1 ORDER BY first_at DESC, id DESC LIMIT 30")
-        .map((c): Record<string, any> => ({ ...c, listed: this.buildList.has(c.package) })),
+        .map((c): Record<string, any> => ({ ...c, listed: this.builds(c.package) })),
     };
   }
 

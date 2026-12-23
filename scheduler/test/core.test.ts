@@ -31,7 +31,7 @@ class World {
   db = new DatabaseSync(":memory:");
   core: SchedulerCore;
 
-  constructor(options: { token?: string; buildList?: string[]; statements?: string[]; now?: number } = {}) {
+  constructor(options: { token?: string; skipList?: string[]; statements?: string[]; now?: number } = {}) {
     for (const statement of options.statements ?? []) this.db.exec(statement);
     this.now = options.now ?? this.now;
     this.core = new SchedulerCore({
@@ -42,7 +42,7 @@ class World {
         return response;
       },
       now: () => this.now,
-      buildList: options.buildList ?? ["limma", "edgeR"],
+      skipList: options.skipList ?? [],
       githubToken: "token" in options ? options.token : "t",
     });
   }
@@ -119,9 +119,9 @@ class World {
   decisions(kind: string) {
     return this.core.decisions(null, 200, null).decisions.filter((d) => d.kind === kind);
   }
-  /** The same database, in a Worker deployed with another build list. */
-  redeploy(buildList: string[]) {
-    this.core = new SchedulerCore({ ...(this.core as any).deps, buildList });
+  /** The same database, in a Worker deployed with another skip list. */
+  redeploy(skipList: string[]) {
+    this.core = new SchedulerCore({ ...(this.core as any).deps, skipList });
   }
   attempts() {
     return this.db.prepare("SELECT * FROM attempts ORDER BY rowid").all() as any[];
@@ -129,7 +129,7 @@ class World {
 }
 
 /** A world whose first sweep is over, in live mode. */
-async function live(options?: { buildList?: string[] }) {
+async function live(options?: { skipList?: string[] }) {
   const w = new World(options);
   await w.pass(HOUR);
   w.core.setSettings({ mode: "live" });
@@ -186,8 +186,8 @@ test("a commit the sweep found first is credited when the feed catches up", asyn
   assert.deepEqual([devel.seen_by_both, devel.missed_by_feed], [1, 0]);
 });
 
-test("live: dispatches only build-list packages, with the inputs build-package.yml takes", async () => {
-  const w = await live({ buildList: ["limma"] });
+test("live: dispatches every package that is not on the skip list, with the inputs build-package.yml takes", async () => {
+  const w = await live({ skipList: ["edgeR"] });
   w.devel.limma = sha("d");
   w.devel.edgeR = sha("e");
   await w.pass(4 * HOUR);
@@ -381,12 +381,13 @@ test("epoch: every package of the stream is wanted again, once", async () => {
   assert.deepEqual(w.attempts().map((a) => [a.reason, a.epoch]), [["epoch", 2], ["epoch", 2]]);
 });
 
-test("manual: the same commit builds again; other packages are refused; dry run only records", async () => {
-  const w = await live({ buildList: ["limma"] });
+test("manual: the same commit builds again; packages on the skip list or not in the manifest are refused; dry run only records", async () => {
+  const w = await live({ skipList: ["edgeR"] });
   await w.core.buildNow("limma", "devel");
   await w.pass(MINUTE);
   assert.deepEqual(w.dispatches.map((d) => d.inputs.ref), [sha("a")]);
-  assert.throws(() => w.core.buildNow("edgeR", "devel"), /build-list/);
+  assert.throws(() => w.core.buildNow("edgeR", "devel"), /skip-list/);
+  assert.throws(() => w.core.buildNow("notInTheManifest", "devel"), /manifest/);
   w.core.setSettings({ mode: "dry-run" });
   assert.equal((await w.core.buildNow("limma", "release")).id, null);
   await w.pass(HOUR);
@@ -411,8 +412,33 @@ test("a new release branch starts from baselines, and is only applied by a perso
   assert.equal(w.dispatches.length, 0);
 });
 
-test("the build list names packages, each once", async () => {
-  const { default: list } = await import("../build-list.json", { with: { type: "json" } });
+test("live: a commit starts one build, and packages without a new commit start none", async () => {
+  const w = new World();
+  for (let i = 0; i < 50; i++) w.devel[`p${i}`] = sha("a");
+  await w.pass(HOUR);
+  w.core.setSettings({ mode: "live" });
+  await w.pass(9 * HOUR);
+  assert.equal(w.attempts().length, 0, "two sweeps and no commit");
+  w.devel.p7 = sha("b");
+  await w.pass(9 * HOUR);
+  assert.deepEqual(sent(w), ["p7 b"]);
+});
+
+test("live: a package that leaves the manifest is no longer built", async () => {
+  const w = await live();
+  w.core.setSettings({ paused: true });
+  w.devel.edgeR = sha("e");
+  await w.pass(4 * HOUR);
+  assert.equal(w.attempts()[0].state, "queued");
+  delete w.devel.edgeR;
+  await w.pass(5 * HOUR);
+  w.core.setSettings({ paused: false });
+  await w.pass(MINUTE);
+  assert.deepEqual([w.attempts()[0].state, w.dispatches.length], ["superseded", 0]);
+});
+
+test("the skip list names packages, each once", async () => {
+  const { default: list } = await import("../skip-list.json", { with: { type: "json" } });
   const { isPackageName } = await import("../src/sources.ts");
   assert.ok((list as string[]).every(isPackageName));
   assert.equal(new Set(list).size, list.length);
@@ -620,7 +646,7 @@ test("an unclear dispatch goes to review: it is never sent again, and keeps its 
 });
 
 test("three unclear dispatches that did start leave no room for a fourth run", async () => {
-  const w = await live({ buildList: ["p1", "p2", "p3", "p4"] });
+  const w = await live();
   w.onDispatch = () => { throw new DOMException("timed out", "TimeoutError"); };
   for (const p of ["p1", "p2", "p3", "p4"]) w.devel[p] = sha("a");
   await w.pass(4 * HOUR); // baselines
@@ -772,12 +798,12 @@ test("a release roll drops what is queued for the old branch", async () => {
   assert.equal(w.db.prepare("SELECT count(*) AS n FROM heads WHERE branch = 'RELEASE_3_24'").get()!.n, 0);
 });
 
-test("just before the request, a queued build is checked against branch, epoch, build list and the stored head", async () => {
+test("just before the request, a queued build is checked against branch, epoch, manifest and the stored head", async () => {
   const breaks: Record<string, string> = {
     "the branch is now at": `UPDATE heads SET sha = '${sha("9")}' WHERE package = 'limma'`,
     "the epoch is now 7": `INSERT OR REPLACE INTO kv SELECT 'settings', json_set(value, '$.epoch.devel', 7) FROM kv WHERE key = 'settings'`,
     "the devel branch is now devel": "UPDATE attempts SET branch = 'old'",
-    "no longer on the build list": "UPDATE attempts SET package = 'gone'",
+    "on the skip list, or no longer in the manifest": "UPDATE attempts SET package = 'gone'",
   };
   for (const [why, sql] of Object.entries(breaks)) {
     const w = await live();
@@ -862,12 +888,12 @@ test("a branch that moves at every look is asked about once a tick, and what git
   assert.deepEqual([asked, sent(w)], [1, ["limma e"]]);
 });
 
-test("a deploy that takes a package off the build list drops what is queued for it, also while paused", async () => {
+test("a deploy that puts a package on the skip list drops what is queued for it, also while paused", async () => {
   const w = await aboutToSend();
   w.core.setSettings({ paused: true });
-  w.redeploy(["edgeR"]);
+  w.redeploy(["limma"]);
   assert.equal(w.attempts()[0].state, "superseded");
-  w.redeploy(["edgeR", "limma"]); // back again
+  w.redeploy([]); // back again
   w.core.setSettings({ paused: false });
   await w.pass(5 * HOUR);
   assert.equal(w.dispatches.length, 0);
@@ -896,21 +922,6 @@ test("a manual build that has not started follows the branch to a newer commit",
   w.core.setSettings({ max_active: 1 }); // still paused: only manual builds start
   await w.pass(MINUTE);
   assert.deepEqual(w.dispatches.map((d) => d.inputs.ref), [sha("d")]);
-});
-
-test("more than 40 packages on the build list: nothing is dispatched, and the page says why", async () => {
-  const list = Array.from({ length: 41 }, (_, i) => `p${i}`);
-  const w = new World({ buildList: list });
-  assert.throws(() => w.core.setSettings({ mode: "live" }), /names 41 packages and the limit is 40/);
-  assert.match(w.core.snapshot().status.alerts.join(), /limit is 40/);
-  const grown = await live();
-  grown.core.setSettings({ paused: true });
-  grown.devel.limma = sha("d");
-  await grown.pass(4 * HOUR);
-  grown.core.setSettings({ paused: false });
-  grown.redeploy([...list, "limma"]); // in live mode
-  await grown.core.tick();
-  assert.equal(grown.dispatches.length, 0);
 });
 
 // ---- Settling ----
@@ -975,7 +986,8 @@ test("after a day without its jobs a run's result is unknown, and its receipt is
 
 test("a slow GitHub is given up on within the tick, and builds are sent all the same", async () => {
   const list = Array.from({ length: 10 }, (_, i) => `p${i}`);
-  const w = await live({ buildList: [...list, "limma"] });
+  const w = await live();
+  for (const p of list) w.db.exec(`INSERT INTO packages VALUES ('${p}', 1, 0)`);
   w.core.setSettings({ max_active: 11 });
   for (const p of list) {
     w.devel[p] = sha("1");
@@ -1125,8 +1137,7 @@ test("history is bounded by age and count; the keys that prevent repeated builds
 const old = JSON.parse(readFileSync(new URL("fixtures/database-b7e297b.json", import.meta.url), "utf8")) as { now: number; report: any; statements: string[] };
 
 test("a database of the first version goes on with its data, and no build is lost or repeated", async () => {
-  const list = ["limma", "edgeR", "DESeq2", "Biobase", "S4Vectors", "IRanges"];
-  const w = new World({ statements: old.statements, now: old.now, buildList: list });
+  const w = new World({ statements: old.statements, now: old.now });
   const table = (name: string, db = w.db) => db.prepare(`SELECT * FROM ${name}`).all();
   const before = new DatabaseSync(":memory:");
   for (const statement of old.statements) before.exec(statement);
@@ -1138,7 +1149,7 @@ test("a database of the first version goes on with its data, and no build is los
 
   const rows = () => [table("attempts"), table("build_keys"), table("kv")];
   const once = rows();
-  w.redeploy(list);
+  w.redeploy([]);
   assert.deepEqual(rows(), once, "a second start changes nothing");
 
   // The world as it was: the running build ends, and the queue goes out, each once.
