@@ -109,17 +109,22 @@ def claimed(job, want, id, artifacts):
     return a
 
 
+def members(z):
+    """The entries of an artifact's zip, which is refused whole if it holds anything odd."""
+    entries = z.infolist()
+    for e in entries:
+        if e.filename.startswith("/") or ".." in re.split(r"[/\\]", e.filename):
+            raise Rejected(f"{e.filename!r} is outside its artifact")
+        if stat.S_IFMT(e.external_attr >> 16) not in (0, stat.S_IFREG, stat.S_IFDIR):
+            raise Rejected(f"{e.filename!r} is not a regular file")
+    return entries
+
+
 def take(archive, wanted, directory):
     """Copy the package file `wanted` from an artifact's zip into directory; None if there is no
     package file. Nothing else is read, but a zip that holds anything odd is refused whole."""
     with zipfile.ZipFile(archive) as z:
-        entries = z.infolist()
-        for e in entries:
-            if e.filename.startswith("/") or ".." in re.split(r"[/\\]", e.filename):
-                raise Rejected(f"{e.filename!r} is outside its artifact")
-            if stat.S_IFMT(e.external_attr >> 16) not in (0, stat.S_IFREG, stat.S_IFDIR):
-                raise Rejected(f"{e.filename!r} is not a regular file")
-        found = [e for e in entries if PACKAGE_FILE.search(e.filename)]
+        found = [e for e in members(z) if PACKAGE_FILE.search(e.filename)]
         if not found:
             return None
         if [e.filename for e in found] != [wanted]:
@@ -225,6 +230,19 @@ def gh(path, *args, stdout=subprocess.PIPE):
     raise Rejected(f"GitHub did not give {path}")
 
 
+def fetch(api, a, directory):
+    """Download the artifact `a`, as the API lists it, and return its zip's path in directory."""
+    if a["size_in_bytes"] > MAX_BYTES:
+        raise Rejected("is too large")
+    path = Path(directory, str(a["id"]))
+    with open(path, "wb") as f:
+        gh(f"{api}/artifacts/{a['id']}/zip", stdout=f)
+    with open(path, "rb") as f:
+        if f"sha256:{hashlib.file_digest(f, 'sha256').hexdigest()}" != a.get("digest"):
+            raise Rejected("is not the zip GitHub has a digest of")
+    return path
+
+
 def main(out):
     ctx = json.loads(os.environ["CONTEXT"])
     api = f"repos/{ctx['builder']['gh_repo']}/actions"
@@ -236,19 +254,7 @@ def main(out):
     attempts = [listing(f"{run}/attempts/{n}/jobs?per_page=100", "jobs") for n in range(1, ctx["builder"]["run_attempt"] + 1)]
     artifacts = listing(f"{run}/artifacts?per_page=100", "artifacts")
     with tempfile.TemporaryDirectory() as tmp:
-
-        def fetch(a):
-            if a["size_in_bytes"] > MAX_BYTES:
-                raise Rejected("is too large")
-            path = Path(tmp, str(a["id"]))
-            with open(path, "wb") as f:
-                gh(f"{api}/artifacts/{a['id']}/zip", stdout=f)
-            with open(path, "rb") as f:
-                if f"sha256:{hashlib.file_digest(f, 'sha256').hexdigest()}" != a.get("digest"):
-                    raise Rejected("is not the zip GitHub has a digest of")
-            return path
-
-        rec = record(ctx, attempts, artifacts, Path(out, "files"), fetch)
+        rec = record(ctx, attempts, artifacts, Path(out, "files"), lambda a: fetch(api, a, tmp))
     Path(out).mkdir(exist_ok=True)
     Path(out, "record.json").write_text(json.dumps(rec, indent=2) + "\n")
 

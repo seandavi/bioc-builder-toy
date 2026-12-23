@@ -23,8 +23,8 @@ map a job to a platform by that prefix. A skipped matrix job keeps its unexpande
 | `build / macos-release-<arch>` | The same on macOS, release only |
 | `build / bioc-checks` | BiocCheck; advisory, so it can fail in a run that passes |
 | `docker / docker-<tag>-<arch>` | Linux binary built in `bioconductor/bioconductor_docker` |
-| `summary` | Writes the build record |
-| `push` | Sends the build to the registry |
+| `summary` | Writes the build record; collects the jobs' logs and check output |
+| `push` | Sends the build, then the logs and check output, to the registry |
 
 `<r>` is `release` or `devel`, `<tag>` is `devel` or `RELEASE_3_xx`, `<arch>` is `x86_64` or
 `arm64`. A package without compiled code gets `x86_64` only on Linux and Windows, and `arm64` only
@@ -122,12 +122,34 @@ the run, fails with the reason: a refusal, an answer about another build, a file
 the record, or no success within 20 minutes.
 
 - To push again, re-run the `summary` job, not `push`: a token can push only its own attempt, and
-  `summary` writes the new attempt's record.
+  `summary` writes the new attempt's record. Jobs that did not run again are inherited in it, so their
+  logs and check output are not sent with it.
 - The registry accepts builds from this workflow on `main` only.
 - Only runs of `main` push. The job uses the environment `registry-push`, which is limited to `main`
   and which the registry requires in the token. No other job may use it.
 - The repository variable `REGISTRY_PUSH` set to `off` turns pushing off, for a fork. Any other value,
   or none, changes nothing. `REGISTRY` overrides the registry's URL.
+
+### Logs and check output
+
+GitHub deletes a run's logs and artifacts after a while, so the registry gets a copy of what people read
+([bioc-infrastructure#384](https://github.com/seandavi/bioc-infrastructure/issues/384)). For every job of
+the attempt except `summary` and `push`, failed ones included, `scripts/outputs.py` puts in artifact
+`delivery`:
+
+- `outputs/<job id>.log.gz`: the job's log;
+- `outputs/<job id>.check.gz`: a JSON object, file name to text, of the `00check.log`, `00install.out`,
+  `*.Rout`, `*.fail`, `00BiocCheck.log` and `build.log` in the job's artifact. A job with none has no
+  such file.
+
+Longer text loses its middle, and a line in it says how many bytes. The limits are 50 MB for a gzipped log
+(and 250 MB before gzip), 4 MB for a check file and 16 MB for all of a job's.
+
+`push` sends them once the build is stored, so they take no time from the package files: at most 5 minutes,
+within the 20 for everything. The receipt's `outputs_missing` lists the logs the registry still lacks.
+Whatever goes wrong with a log or check output is a warning. It changes neither the record nor the result of
+`summary` or `push`. A registry whose receipt has no `outputs_missing` does not take them yet: `push` warns
+once and sends none.
 
 ## Trust
 
@@ -147,6 +169,9 @@ is that **one package cannot affect another package's build**. So:
   takes that one file, checked, to a directory of its own (`.github/actions/get-source`), and nothing
   else the source job uploaded. `summary` checks that the file it reads is that one, and that every job
   was given it.
+- Logs and check output are the package's own text, passed on for people to read. `scripts/outputs.py` reads
+  the files out of the zip by the same rules, up to a limit, and unpacks nothing to disk. No decision
+  depends on them.
 - `push` gets those copies (artifact `delivery`, kept a day), not the package jobs' artifacts.
 - No job restores or saves a cache, since a package could change what a later build restores.
 

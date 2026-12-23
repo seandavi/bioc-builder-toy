@@ -127,12 +127,14 @@ jobs:
 
   summary:
     # Writes record.json (build record v2, seandavi/bioc-infrastructure#288) as artifact `record`,
-    # on every run, failed ones included, and with the package files it names as artifact `delivery`.
-    # If anything a package job left behind does not fit, this fails and there is no record.
+    # on every run, failed ones included, and with the package files it names and the jobs' logs and
+    # check output as artifact `delivery`.
+    # If anything a package job left behind does not fit, this fails and there is no record. A log or
+    # check output that is missing or odd is only a warning.
     needs: [resolve, build, docker]
     if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40  # 10 of them for the logs and check output
     permissions:
       actions: read  # this run's jobs and artifacts
       contents: read
@@ -170,6 +172,12 @@ jobs:
           name: record
           path: delivery/record.json
           overwrite: true  # a re-run's record replaces the earlier attempt's
+      - name: Collect logs and check output
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/outputs.py delivery  # no -I: it imports record.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: delivery
         with:
@@ -183,7 +191,7 @@ jobs:
     # Sends the record and the files it names to the registry (ADR 0021 in
     # seandavi/bioc-infrastructure). Failed builds are sent too. The registry checks this job's
     # OIDC token, so nothing here is a secret. The job runs only this repository's code, and sees
-    # nothing of the package but the files the summary job picked. No receipt, and the run fails.
+    # nothing of the package but the files and text the summary job picked. No receipt, and the run fails.
     # A fork sets the repository variable REGISTRY_PUSH to "off", since the registry refuses its builds.
     needs: summary
     # Only main pushes: the registry accepts only tokens that name the environment registry-push,
@@ -207,7 +215,7 @@ jobs:
       - name: Push the build
         env:
           REGISTRY: ${{ vars.REGISTRY || 'https://registry.bioconductor.org' }}
-        run: python3 -I scripts/push.py delivery/record.json delivery/files receipt.json
+        run: python3 -I scripts/push.py delivery/record.json delivery/files receipt.json delivery/outputs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: receipt
