@@ -166,8 +166,9 @@ test("webhook: unsigned and oversized bodies are refused, a signed one is taken"
   const large = () => new ReadableStream({ start(c) { for (let i = 0; i < 30; i++) c.enqueue(new Uint8Array(50_000)); c.close(); } }); // no Content-Length
   assert.equal((await send(large(), signed(""))).status, 413);
   assert.equal((await send(large())).status, 401, "not read at all");
-  const body = JSON.stringify({ repository: { full_name: "seandavi/bioc-package-builder" }, workflow_job: { id: 1, run_id: 2, run_attempt: 1, name: "build / source", status: "queued", conclusion: null } });
+  const body = JSON.stringify({ repository: { full_name: "seandavi/bioc-package-builder" }, workflow_job: { id: 1, run_id: 2, run_attempt: 1, name: "build / source", status: "queued", conclusion: null, created_at: "2026-12-21T10:00:00Z" } });
   assert.deepEqual(await (await send(body, signed(body))).json(), { ok: true });
+  assert.deepEqual(await object.rows("SELECT queued_at FROM jobs WHERE job_id = 1"), [{ queued_at: Date.UTC(2026, 11, 21, 10) }]);
 });
 
 test("a tick that fails still sets the next alarm", async () => {
@@ -247,7 +248,7 @@ test("an object with the database of the first version starts, keeps its data an
   await restarted("old");
   const count = async (table: string) => (await other("old").rows(`SELECT count(*) AS n FROM ${table}`))[0].n;
   for (const table of ["heads", "commits", "packages"]) assert.equal(await count(table), old.statements.filter((s) => s.startsWith(`INSERT INTO ${table} `)).length, table);
-  assert.deepEqual(await other("old").rows("SELECT value FROM kv WHERE key = 'schema'"), [{ value: "2" }]);
+  assert.deepEqual(await other("old").rows("SELECT value FROM kv WHERE key = 'schema'"), [{ value: "3" }]);
   const { status, body } = await other("old").admin("build", { package: "limma", stream: "devel" });
   assert.equal(status, 200, JSON.stringify(body));
   assert.equal(JSON.parse(await other("old").report()).commits[0].commits >= 8, true);

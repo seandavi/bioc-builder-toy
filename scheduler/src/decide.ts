@@ -72,6 +72,7 @@ export interface GithubJob {
   name: string;
   status: string;
   conclusion: string | null;
+  created_at?: string | null;
   started_at: string | null;
   completed_at: string | null;
   steps?: { name: string; conclusion: string | null }[];
@@ -83,6 +84,7 @@ export interface Job {
   run_attempt: number;
   status: string;
   conclusion: string | null;
+  queued_at: number | null;
   started_at: number | null;
   completed_at: number | null;
   /** 1 when the machine failed rather than the package. */
@@ -105,6 +107,17 @@ export function isLost(job: GithubJob): boolean {
   if (job.conclusion !== "failure") return false;
   const failed = job.steps?.find((s) => s.conclusion === "failure");
   return !failed || /^(Set up job|Initialize containers)$/.test(failed.name);
+}
+
+/**
+ * When a job began to wait for a runner: GitHub creates it once the jobs it needs are done. A queued
+ * job's started_at says nothing: it can be set before there is a runner. "Re-run failed jobs" lists the
+ * jobs it did not repeat again, created now but started back then: those never waited, so null.
+ */
+export function queuedAt(job: GithubJob): number | null {
+  const created = Date.parse(job.created_at ?? "");
+  if (Number.isNaN(created) || (statusRank(job.status) > 0 && Date.parse(job.started_at ?? "") < created)) return null;
+  return created;
 }
 
 export function jobVerdict(job: GithubJob): string | null {
@@ -151,6 +164,8 @@ export interface Cell {
   stage: Stage;
   state: CellState;
   verdict: string | null;
+  /** The longest that one of its jobs waited for a runner, in ms; null if none has started or it is not known. */
+  waited: number | null;
   started_at: number | null;
   completed_at: number | null;
 }
@@ -176,15 +191,17 @@ export function stageCells(allJobs: Job[], runDone: boolean): Cell[] {
     if (!mine.length) {
       // A package without compiled code has no arm64 Linux job: known once the other jobs exist.
       const none = runDone || (stage === "linux-arm64" && fannedOut);
-      return { stage, state: none ? "none" : "waiting", verdict: null, started_at: null, completed_at: null };
+      return { stage, state: none ? "none" : "waiting", verdict: null, waited: null, started_at: null, completed_at: null };
     }
     const states = mine.map(jobCell);
     const starts = mine.flatMap((j) => (j.started_at === null || jobCell(j) === "queued" ? [] : [j.started_at]));
+    const waits = mine.flatMap((j) => (j.queued_at === null || j.started_at === null || ["queued", "none"].includes(jobCell(j)) ? [] : [j.started_at - j.queued_at]));
     const ends = mine.map((j) => j.completed_at);
     return {
       stage,
       state: CELL_ORDER.find((s) => states.includes(s)) ?? "waiting",
       verdict: VERDICTS.find((v) => mine.some((j) => j.verdict === v)) ?? null,
+      waited: waits.length ? Math.max(...waits) : null,
       started_at: starts.length ? Math.min(...starts) : null,
       completed_at: ends.some((e) => e === null) ? null : Math.max(...(ends as number[])),
     };
