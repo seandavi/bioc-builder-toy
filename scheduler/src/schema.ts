@@ -4,7 +4,7 @@ export type Value = string | number | null;
 export type Sql = (query: string, ...args: Value[]) => Record<string, any>[];
 
 /** Goes up with every change that a database in use has to be converted for: see migrate(). */
-const VERSION = 2;
+const VERSION = 3;
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
@@ -42,9 +42,10 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS attempts_finished ON attempts (finished_at)`,
   `CREATE INDEX IF NOT EXISTS attempts_package ON attempts (package, stream)`,
   // By run id, not attempt id: a job event may arrive before its run is known to be ours.
+  // queued_at: see queuedAt(); null also for jobs stored before version 3.
   `CREATE TABLE IF NOT EXISTS jobs (job_id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, run_attempt INTEGER NOT NULL,
      name TEXT NOT NULL, status TEXT NOT NULL, conclusion TEXT, started_at INTEGER, completed_at INTEGER,
-     lost INTEGER NOT NULL, verdict TEXT, seen_at INTEGER NOT NULL)`,
+     lost INTEGER NOT NULL, verdict TEXT, seen_at INTEGER NOT NULL, queued_at INTEGER)`,
   `CREATE INDEX IF NOT EXISTS jobs_run ON jobs (run_id)`,
 ];
 
@@ -64,5 +65,7 @@ export function migrate(sql: Sql) {
     sql(`DELETE FROM build_keys WHERE claim = 'auto' AND EXISTS (SELECT 1 FROM attempts a WHERE a.state = 'queued'
       AND a.package = build_keys.package AND a.branch = build_keys.branch AND a.sha = build_keys.sha AND a.epoch = build_keys.epoch)`);
   }
+  // A new database counts as version 1, but has the column already.
+  if (from < 3 && !sql("SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'queued_at'").length) sql("ALTER TABLE jobs ADD COLUMN queued_at INTEGER");
   sql("INSERT OR REPLACE INTO kv VALUES ('schema', ?)", JSON.stringify(VERSION));
 }

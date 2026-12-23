@@ -323,6 +323,37 @@ test("webhooks: repeated and out-of-order events, a job before its run, and a re
   assert.equal(w.attempts().length, 1);
 });
 
+test("when a job was queued: the earliest time known stays, in any order of events", async () => {
+  const w = await live();
+  w.devel.limma = sha("d");
+  await w.pass(4 * HOUR);
+  const run = w.runs[0]!;
+  const t = w.now;
+  const iso = (minutes: number) => new Date(t + minutes * MINUTE).toISOString();
+  const job = (id: number, over: object) => ({ id, run_id: run.id, run_attempt: 1, name: `build / macos-${id}`, conclusion: null, completed_at: null, created_at: iso(0), started_at: iso(0), status: "queued", ...over });
+  const started = { status: "in_progress", started_at: iso(23) };
+  const done = { ...started, status: "completed", conclusion: "success", completed_at: iso(30) };
+  const queued = () => w.db.prepare("SELECT queued_at FROM jobs ORDER BY job_id").all().map((r) => r.queued_at);
+  w.core.onJob(job(1, {})); // in order
+  w.core.onJob(job(1, started));
+  w.core.onJob(job(2, started)); // out of order
+  w.core.onJob(job(2, {}));
+  w.core.onJob(job(3, {})); // the later one does not say, or says later
+  w.core.onJob(job(3, { ...started, created_at: undefined }));
+  w.core.onJob(job(4, {}));
+  w.core.onJob(job(4, { ...started, created_at: iso(5) }));
+  w.core.onJob(job(5, { ...started, created_at: undefined })); // the first one does not say
+  assert.deepEqual(queued(), [t, t, t, t, null]);
+  assert.equal(w.core.snapshot().inflight[0]!.cells.find((c) => c.stage === "macos")!.waited, 23 * MINUTE);
+
+  // The full list at the end, from the REST API: it has a job no event was seen of, and adds what was missing.
+  w.jobs = [1, 2, 3, 4, 5, 6].map((id) => job(id, id === 1 ? { ...done, created_at: undefined } : done));
+  w.core.onRun({ ...run, status: "completed", conclusion: "success" });
+  await w.pass(5 * MINUTE);
+  assert.equal(w.attempts()[0].verdict, "passed");
+  assert.deepEqual(queued(), [t, t, t, t, t, t]);
+});
+
 test("missed webhooks: a silent run is looked up", async () => {
   const w = await live();
   w.devel.limma = sha("d");
@@ -1107,7 +1138,7 @@ test("history is bounded by age and count; the keys that prevent repeated builds
   w.db.exec("BEGIN");
   const attempt = w.db.prepare("INSERT INTO attempts (id, package, stream, branch, sha, epoch, reason, state, queued_at) VALUES (?, 'x', 'devel', 'devel', 'x', 1, 'commit', 'superseded', ?)");
   for (let i = 0; i < KEEP_ROWS.attempts + 10; i++) attempt.run(`x${i}`, w.now + i);
-  const job = w.db.prepare("INSERT INTO jobs VALUES (?, 5, 1, 'test', 'completed', 'success', 0, 0, 0, NULL, ?)");
+  const job = w.db.prepare("INSERT INTO jobs VALUES (?, 5, 1, 'test', 'completed', 'success', 0, 0, 0, NULL, ?, NULL)");
   for (let i = 0; i < KEEP_ROWS.jobs + 10; i++) job.run(i, w.now + i);
   const decision = w.db.prepare("INSERT INTO decisions (at, kind) VALUES (?, 'old')");
   for (let i = 0; i < KEEP_ROWS.decisions + 10; i++) decision.run(w.now + i);
@@ -1141,7 +1172,8 @@ test("a database of the first version goes on with its data, and no build is los
   const table = (name: string, db = w.db) => db.prepare(`SELECT * FROM ${name}`).all();
   const before = new DatabaseSync(":memory:");
   for (const statement of old.statements) before.exec(statement);
-  for (const name of ["heads", "commits", "packages", "jobs"]) assert.deepEqual(table(name), table(name, before), name);
+  for (const name of ["heads", "commits", "packages"]) assert.deepEqual(table(name), table(name, before), name);
+  assert.deepEqual(table("jobs").map((j) => ({ ...j })), table("jobs", before).map((j) => ({ ...j, queued_at: null })));
   assert.deepEqual(JSON.parse(JSON.stringify(w.core.dryRunReport())), old.report);
   const of = (pkg: string) => w.attempts().filter((a) => a.package === pkg).map((a) => [a.sha[0], a.reason, a.state]);
   assert.deepEqual(of("IRanges"), [["6", "commit", "finished"], ["6", "retry", "superseded"]]);
@@ -1162,4 +1194,22 @@ test("a database of the first version goes on with its data, and no build is los
   assert.deepEqual(sent(w), ["limma 7", "edgeR 9"]);
   assert.deepEqual(of("Biobase"), [["4", "commit", "review"]]);
   assert.equal(w.core.snapshot().status.last_sweep!.unread, 0, "the sweep that was under way was finished");
+});
+
+test("a database of version 2 gets jobs.queued_at and keeps its jobs", () => {
+  // Version 2 had the tables of today without that column.
+  const w = new World({ statements: old.statements, now: old.now });
+  w.db.exec("ALTER TABLE jobs DROP COLUMN queued_at; UPDATE kv SET value = '2' WHERE key = 'schema'");
+  const dump = () => ["attempts", "build_keys", "commits", "decisions", "heads", "jobs", "packages"].map((t) => w.db.prepare(`SELECT * FROM ${t}`).all().map((row) => ({ ...row })));
+  const before = dump();
+  assert.equal(before[5]!.length, 2);
+  before[5] = before[5]!.map((j) => ({ ...j, queued_at: null }));
+  for (const start of ["first", "second"]) {
+    w.redeploy([]);
+    assert.deepEqual(dump(), before, `${start} start`);
+    assert.equal(w.db.prepare("SELECT value FROM kv WHERE key = 'schema'").get()!.value, "3");
+  }
+  const at = new Date(w.now).toISOString();
+  w.core.onJob({ id: 9, run_id: 1, run_attempt: 1, name: "build / source", status: "queued", conclusion: null, created_at: at, started_at: at, completed_at: null });
+  assert.equal(w.db.prepare("SELECT queued_at FROM jobs WHERE job_id = 9").get()!.queued_at, w.now);
 });

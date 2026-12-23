@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { holdUntil, isLost, isNewer, jobVerdict, judgeRun, percentile, stageCells, stagesOf, whyBuild, type GithubJob, type Job } from "../src/decide.ts";
+import { holdUntil, isLost, isNewer, jobVerdict, judgeRun, percentile, queuedAt, stageCells, stagesOf, whyBuild, type GithubJob, type Job } from "../src/decide.ts";
 
 const githubJob = (over: Partial<GithubJob>): GithubJob => ({
   id: 1, run_id: 1, run_attempt: 1, name: "build / linux-release-x86_64", status: "completed", conclusion: "success",
   started_at: "2026-12-21T10:00:00Z", completed_at: "2026-12-21T10:05:00Z", steps: [], ...over,
 });
 const job = (name: string, over: Partial<Job> = {}): Job => ({
-  name, run_attempt: 1, status: "completed", conclusion: "success", started_at: 1000, completed_at: 2000, lost: 0, verdict: null, ...over,
+  name, run_attempt: 1, status: "completed", conclusion: "success", queued_at: 400, started_at: 1000, completed_at: 2000, lost: 0, verdict: null, ...over,
 });
 
 test("rule: a new commit or a new epoch, and nothing else", () => {
@@ -105,6 +105,25 @@ test("cells: the worst job shows, and stages that will not run say so", () => {
   const skipped = { conclusion: "skipped" };
   const stopped = states([job("build / source", { conclusion: "failure" }), job("build / linux-${{ inputs.r }}-${{ matrix.arch }}", skipped), job("docker", skipped)]);
   assert.deepEqual([stopped.source, stopped["linux-x86_64"], stopped["linux-arm64"], stopped.container], ["failed", "none", "none", "none"]);
+});
+
+test("when a job was queued: its creation, whatever started_at says before it has a runner", () => {
+  const created_at = "2026-12-21T09:58:00Z";
+  const at = Date.parse(created_at);
+  assert.equal(queuedAt(githubJob({ created_at })), at);
+  assert.equal(queuedAt(githubJob({ created_at, status: "queued", started_at: "2026-12-21T09:57:59Z" })), at);
+  assert.equal(queuedAt(githubJob({ created_at, status: "queued", started_at: null })), at);
+  assert.equal(queuedAt(githubJob({})), null);
+  // Real times of run 50990974575, attempt 2: a job that "re-run failed jobs" did not repeat.
+  assert.equal(queuedAt(githubJob({ created_at: "2026-12-22T07:46:50Z", started_at: "2026-12-22T06:35:01Z" })), null);
+});
+
+test("cells: the longest wait of the jobs that have started", () => {
+  const waited = (...jobs: Partial<Job>[]) => stageCells(jobs.map((j, i) => job(`build / macos-devel-${i}`, j)), false).find((c) => c.stage === "macos")!.waited;
+  assert.equal(waited({}, { queued_at: 100 }), 900);
+  assert.equal(waited({}, { status: "queued", conclusion: null, queued_at: 0 }), 600, "still waiting, and its started_at means nothing");
+  assert.equal(waited({ queued_at: null }), null);
+  assert.equal(waited({ conclusion: "skipped", queued_at: 1000 }), null);
 });
 
 test("percentiles", () => {

@@ -261,9 +261,9 @@ app.post("/github/webhook", async (c) => {
     const { id, path, event: trigger, head_branch, run_attempt, display_title, status, conclusion, created_at, run_started_at, updated_at } = payload.workflow_run;
     await scheduler(c.env).github("workflow_run", { id, path, event: trigger, head_branch, run_attempt, display_title, status, conclusion, created_at, run_started_at, updated_at });
   } else if (event === "workflow_job" && payload.workflow_job) {
-    const { id, run_id, run_attempt, name, status, conclusion, started_at, completed_at, steps } = payload.workflow_job;
+    const { id, run_id, run_attempt, name, status, conclusion, created_at, started_at, completed_at, steps } = payload.workflow_job;
     await scheduler(c.env).github("workflow_job", {
-      id, run_id, run_attempt, name, status, conclusion, started_at, completed_at,
+      id, run_id, run_attempt, name, status, conclusion, created_at, started_at, completed_at,
       steps: (steps ?? []).map((s: any) => ({ name: s.name, conclusion: s.conclusion })),
     });
   } else return c.json({ ignored: event ?? "no event" });

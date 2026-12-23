@@ -6,7 +6,7 @@
 // overwrite a newer one. Webhook events do not take the lock: anything that awaits must re-read its row.
 import {
   DELIVERY_GRACE, STREAMS, holdUntil, isLost, isNewer, jobVerdict, judgeRun, nextReceiptCheck,
-  percentile, stageCells, statusRank, whyBuild,
+  percentile, queuedAt, stageCells, statusRank, whyBuild,
   type GithubJob, type Job, type Mode, type Reason, type Stream, type Verdict,
 } from "./decide.ts";
 import { migrate, type Sql, type Value } from "./schema.ts";
@@ -794,10 +794,12 @@ export class SchedulerCore {
   }
 
   private storeJob(job: GithubJob) {
+    // The earliest queued_at known stays: min() skips nulls.
     this.sql(
-      "INSERT OR REPLACE INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      `INSERT OR REPLACE INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+         (SELECT min(t) FROM (SELECT queued_at AS t FROM jobs WHERE job_id = ? UNION ALL SELECT ?)))`,
       job.id, job.run_id, job.run_attempt, job.name.slice(0, 200), job.status, job.conclusion, ms(job.started_at), ms(job.completed_at),
-      isLost(job) ? 1 : 0, jobVerdict(job), this.deps.now());
+      isLost(job) ? 1 : 0, jobVerdict(job), this.deps.now(), job.id, queuedAt(job));
   }
 
   private async followAttempts() {
