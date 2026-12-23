@@ -9,6 +9,21 @@ finished build to the Bioconductor registry. Everything stays as run artifacts t
 `bioc-checks`, `record`, `receipt`, `outputs-receipt`). Two more, `delivery` and `outputs`, hold copies for
 the `push` job and are kept a day.
 
+## How it fits together
+
+The [scheduler](scheduler/README.md) notices a commit and starts a run of `build-package.yml`. The run
+pushes its finished build to the registry, which stores it and decides separately whether to publish it.
+
+<a href="https://seandavi.github.io/bioc-infrastructure/build-system/index.html"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://seandavi.github.io/bioc-infrastructure/build-system/architecture-dark.svg">
+  <img alt="Commit feeds, git and the manifest feed the scheduler, which starts GitHub Actions runs; a run pushes its build to the registry." src="https://seandavi.github.io/bioc-infrastructure/build-system/architecture-light.svg">
+</picture></a>
+
+*Amber: outside services and people. Green: this repository. Violet: the registry. Dashed: switched off.*
+
+[How packages are built and delivered](https://seandavi.github.io/bioc-infrastructure/build-system/index.html) has the rest: triggers, how a package gets in,
+authentication with the registry, and the database schema.
+
 ## Jobs
 
 Each job's name ends in its *config*, which is also what the build record calls it. A dashboard can
