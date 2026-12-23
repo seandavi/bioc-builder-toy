@@ -23,10 +23,10 @@ builds nothing.
   - There is one automatic build per package, branch, commit and epoch, ever. The primary key of the
     table `build_keys` enforces it, also when a branch goes back to an earlier commit. Nothing is
     retried: after any failure, only a build asked for by hand repeats one.
-  - What is queued is dropped when the head, the epoch, the release branch or the build list changes.
+  - What is queued is dropped when the head, the epoch, the release branch, the manifest or the skip list changes.
     A manual build that has not started follows the branch to the newer commit.
-- **Dispatches** `build-package.yml` on `main`, only for packages in
-  [`build-list.json`](build-list.json) and only in live mode. One run at a time per package and branch.
+- **Dispatches** `build-package.yml` on `main`, only in live mode, for every
+  package in the manifest except those in [`skip-list.json`](skip-list.json). One run at a time per package and branch.
   - Just before it sends a build, the scheduler asks git for the branch head. If that is a newer
     commit, the newer one is built instead. If git does not answer or has no such branch, nothing is
     sent and it asks again 5 minutes later.
@@ -89,7 +89,7 @@ Kept in the Durable Object and changed with `POST /admin/...`, a JSON body and
 | | `{"max_active": 3}` | Most runs at a time, 0 to 20 |
 | `/admin/epoch` | `{"stream": "devel"}` | Adds 1 to the stream's epoch: every package of the stream is wanted again. For a new R or image. In live mode it is refused with the number of builds it starts; send that back as `"confirm": 12` |
 | `/admin/versions` | `{"release": "3.24", "devel": "3.25"}` | After a Bioconductor release. The new branch starts from baselines, and what is queued for the old one is dropped |
-| `/admin/build` | `{"package": "limma", "stream": "devel"}` | Build the current head now, whatever was tried before. Build list only. If that commit is already queued, it moves to the front |
+| `/admin/build` | `{"package": "limma", "stream": "devel"}` | Build the current head now, whatever was tried before. Not for packages on the skip list. If that commit is already queued, it moves to the front |
 | `/admin/resolve` | `{"id": "limma-1a2b3c4d-5e6f7a8b", "action": "adopt", "run_id": 123}` | For a build that needs review: follow this run. The run must carry the id in its title |
 | | `{"id": "...", "action": "close"}` | No run started: give it up for good. To build the commit after all, use `/admin/build` next |
 
@@ -100,9 +100,13 @@ a run that turns up afterward is not followed, and its slot has been given away.
 The scheduler reads the versions in bioconductor.org's `config.yaml` daily. If they differ from its
 own, the dashboard says so and nothing changes until someone calls `/admin/versions`.
 
-`build-list.json` is an array of package names, e.g. `["limma", "edgeR"]`, 40 at most: with more,
-nothing is dispatched and the page says why. A change takes effect with the next deploy: a package added
-to it is built from its next commit on. The trial's are packages no other Bioconductor package depends on. What is queued for a package taken off the list is dropped then.
+`skip-list.json` is an array of package names, e.g. `["limma"]`: they are watched, and never built. It is
+empty; it is for a package that disturbs the others. A change takes effect with the next deploy. What is
+queued for a package put on it is dropped, and one taken off it is built from its next commit on.
+
+**A Bioconductor release** bumps the version of every package on both branches, which is a new commit for
+each: thousands of builds. Decide beforehand: pause first, or let the queue run for days. The queue holds
+only each branch's newest commit. For the same reason `/admin/epoch` now starts a build of every package of the stream.
 
 History is kept for a year and up to 50,000 decisions, 50,000 commits and 5,000 builds. What prevents
 repeated builds is stored apart and never deleted.
@@ -142,8 +146,7 @@ function, a fetch and a clock (so the tests run it on `node:sqlite` without netw
    The first deploy starts a dry run, with the first sweep recording baselines.
 2. Set the admin key: `npx wrangler secret put ADMIN_KEY`.
 3. Let it run for some days and read `/api/dry-run-report`.
-4. Before going live: check that the builder on `main` has the job names in its README, fill
-   `build-list.json`, set `GITHUB_DISPATCH_TOKEN` and `GITHUB_WEBHOOK_SECRET`, and add a webhook to
+4. Before going live: check that the builder on `main` has the job names in its README, set `GITHUB_DISPATCH_TOKEN` and `GITHUB_WEBHOOK_SECRET`, and add a webhook to
    this repository: payload URL `https://<worker>/github/webhook`, content type `application/json`,
    the same secret, events *Workflow runs* and *Workflow jobs*.
 5. `POST /admin/settings` with `{"mode": "live"}`.

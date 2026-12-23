@@ -1,7 +1,7 @@
 // The Worker: routes, and the Durable Object that hosts the scheduler (src/core.ts).
 import { DurableObject } from "cloudflare:workers";
 import { Hono, type Context } from "hono";
-import buildList from "../build-list.json";
+import skipList from "../skip-list.json";
 import { Refused, REPO, SchedulerCore } from "./core.ts";
 import { isPackageName } from "./sources.ts";
 import { clientKey, readLimited, validBearer, validSignature } from "./webhook.ts";
@@ -55,7 +55,7 @@ export class Scheduler extends DurableObject<Env> {
       sql: (query, ...args) => ctx.storage.sql.exec(query, ...args).toArray(),
       fetch: (url, init) => fetch(url, init),
       now: () => Date.now(),
-      buildList,
+      skipList,
       githubToken: env.GITHUB_DISPATCH_TOKEN,
       changed: () => this.broadcast(),
     });

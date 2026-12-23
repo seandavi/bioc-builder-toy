@@ -22,7 +22,7 @@ export function run(kind, receive) {
       feed: ["devel", "release"].map((stream) => ({ stream, checked_at: t - 2 * MIN, changed_at: t - 9 * MIN })),
       sweep: dry ? { started_at: t - 5 * MIN, checked: 900, total: 2545, deferred: 0 } : null,
       last_sweep: { started_at: t - 96 * MIN, finished_at: t - 84 * MIN, checked: 2545, total: 2545, found: none ? 0 : 3, missing: 0, unread: 0 },
-      next_sweep: t + 144 * MIN, watching: 2545, build_list: 40,
+      next_sweep: t + 144 * MIN, watching: 2545, skipped: 2,
       alerts: dry || none ? [] : ["bioconductor.org now says release 3.25 and devel 3.26; the scheduler still uses 3.24 and 3.25."],
     },
     today: { since: t, commits: none ? 0 : 23, would_build: dry ? 23 : 17, started: none ? 0 : 6, passed: none ? 0 : 3, failed: none ? 0 : 1, infrastructure: none ? 0 : 1, undelivered: none ? 0 : 1 },

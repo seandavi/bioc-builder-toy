@@ -29,7 +29,8 @@ export class Scheduler extends Real {
       }
       return outside((env as Handles).OUTSIDE, url, init);
     };
-    (this.core as any).buildList.add("limma");
+    // limma is in the manifest, which the object otherwise reads from the network.
+    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO packages VALUES ('limma', 1, 1)");
   }
   private crashBeforePost = false;
   armCrash() {

@@ -151,7 +151,7 @@ function reviewRow(r) {
 function commitRow(r) {
   const words = { feed: "feed", sweep: "sweep", dispatch: "just before a build", manual: "by hand" };
   const other = r.first_signal === "sweep" ? (r.feed_at ? `, feed ${span(r.feed_at - r.first_at)} later` : ", not in the feed yet") : "";
-  const unlisted = r.listed === false && state.status?.mode !== "dry-run" ? " · not on the build list" : "";
+  const unlisted = r.listed === false && state.status?.mode !== "dry-run" ? " · on the skip list" : "";
   return h("li", { "data-commit": r.id },
     h("span", { class: "when fine" }, clock("ago", r.first_at)),
     h("span", { class: "subject" }, packageLink(r), " ", streamTag(r), " ", commitLink(r)),
@@ -187,7 +187,7 @@ function drawStatus() {
   $("mode-note").hidden = false;
   $("mode-note").textContent = dry
     ? `The lists below show what would be built in ${versions} if the scheduler were live. No build is started.`
-    : `Live${s.paused ? ", but paused: only builds asked for by hand start" : ""}. Builds up to ${s.max_active} at a time from a list of ${plural(s.build_list, "package")}, and watches ${number.format(s.watching)} in ${versions}.`;
+    : `Live${s.paused ? ", but paused: only builds asked for by hand start" : ""}. Builds up to ${s.max_active} at a time, on new commits only, of the ${number.format(s.watching)} packages in ${versions}${s.skipped ? `, except ${number.format(s.skipped)} on the skip list` : ""}.`;
 
   const checked = Math.min(...s.feed.map((f) => f.checked_at ?? 0));
   const alerts = [...s.alerts];
@@ -219,14 +219,15 @@ function drawStatus() {
   $("review-section").hidden = !state.review?.length;
   $("queue-section").hidden = dry && !state.queued;
   $("recent-section").hidden = dry && !state.recent?.length;
-  $("would-h").textContent = dry ? "Would be built" : "Not on the build list";
-  $("would-legend").textContent = `Newest first: package, stream, commit, reason, and when it was decided. ${dry ? "In a dry run these are only recorded." : `Only the ${plural(s.build_list, "package")} on the build list are built. Commits to the others are recorded, and nothing is started.`}`;
+  $("would-section").hidden = !dry && !s.skipped;
+  $("would-h").textContent = dry ? "Would be built" : "On the skip list";
+  $("would-legend").textContent = `Newest first: package, stream, commit, reason, and when it was decided. ${dry ? "In a dry run these are only recorded." : "Commits to packages on the skip list are recorded, and nothing is started."}`;
 }
 
 function drawInflight() {
   const rows = state.inflight;
   $("inflight-count").textContent = rows.length ? number.format(rows.length) : "";
-  if (!rows.length) return show("inflight", empty("No build is running. The next one starts when a package on the build list gets a new commit."));
+  if (!rows.length) return show("inflight", empty("No build is running. The next one starts when a package gets a new commit."));
   const heads = h("div", { class: "heads", "aria-hidden": "true" }, h("span", {}, "Package"), h("div", { class: "cells" }, Object.values(STAGE_NAMES).map((n) => h("span", {}, n))));
   show("inflight", heads, list(rows, inflightRow, { class: "builds" }));
 }
