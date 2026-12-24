@@ -118,20 +118,21 @@ function inflightRow(r) {
 }
 
 function recentRow(r) {
-  const state = { passed: "passed", failed: "failed", infrastructure: "lost", unknown: "lost", "dispatch-error": "lost", closed: "none" }[r.verdict] ?? "queued";
+  // Jobs pass or fail, not packages. Only what the jobs do not show is said about the whole build.
+  const note = ["passed", "failed"].includes(r.verdict) ? null : (VERDICTS[r.verdict] ?? "ended, being checked");
+  const detail = r.delivery ? null : r.detail;
   const delivery = !r.delivery ? ["", ""]
     : r.delivery === "delivered" ? ["delivered", "delivered"]
     : r.delivery === "undelivered" ? ["undelivered", "undelivered"] : ["pending", "delivery pending"];
   return h("li", { class: "done" },
-    h("span", { class: `outcome s-${state}` }, mark(state), VERDICTS[r.verdict] ?? "ended, being checked"),
     h("span", { class: "subject" }, packageLink(r), " ", streamTag(r), " ", commitLink(r)),
-    h("ol", { class: "strip", "aria-label": "Stages" }, r.cells.map((c) =>
-      h("li", { class: `s-${c.state}`, title: `${STAGE_NAMES[c.stage]}: ${STATE_WORDS[c.state]}` }, mark(c.state), h("span", { class: "visually-hidden" }, `${STAGE_NAMES[c.stage]} ${STATE_WORDS[c.state]}`)))),
     h("span", { class: "fine" },
       r.run_id ? h("a", { href: runUrl(r), "data-key": `r-${r.id}` }, r.started_at ? duration(r.finished_at - r.started_at) : "GitHub run") : null,
       r.run_id ? ", " : null, clock("ago", r.finished_at)),
     h("span", { class: `delivery ${delivery[0]}`, title: r.detail }, delivery[1]),
-    r.detail && !r.delivery ? h("span", { class: "fine wide" }, r.detail) : null);
+    h("ol", { class: "strip", "aria-label": "Jobs" }, r.cells.map((c) =>
+      h("li", { class: `s-${c.state}`, title: STATE_WORDS[c.state] }, mark(c.state), STAGE_NAMES[c.stage] ?? c.stage, h("span", { class: "visually-hidden" }, ` ${STATE_WORDS[c.state]}`)))),
+    note || detail ? h("span", { class: "fine wide" }, [note, detail].filter(Boolean).join(": ")) : null);
 }
 
 function wantedRow(r) {
@@ -257,13 +258,19 @@ function drawCommits() {
 
 const DRAW = { status: drawStatus, today: drawStatus, queued: drawStatus, inflight: drawInflight, review: drawReview, queue: drawQueue, would_build: drawWould, recent: drawRecent, commits: drawCommits };
 
+function spoken(r) {
+  if (!["passed", "failed"].includes(r.verdict)) return VERDICTS[r.verdict];
+  const failed = r.cells.filter((c) => c.state === "failed").map((c) => STAGE_NAMES[c.stage]);
+  return failed.length ? `${failed.join(", ")} failed` : "finished";
+}
+
 let finishedIds = null;
 function announceFinished() {
   // The only spoken updates: builds that ended. Everything else would be noise.
   const judged = state.recent.filter((r) => r.verdict);
   const fresh = finishedIds ? judged.filter((r) => !finishedIds.has(`${r.id} ${r.run_attempt}`)) : [];
   finishedIds = new Set(judged.map((r) => `${r.id} ${r.run_attempt}`));
-  if (fresh.length) $("announce").textContent = fresh.map((r) => `${r.package} ${r.stream}: ${VERDICTS[r.verdict]}`).join(". ");
+  if (fresh.length) $("announce").textContent = fresh.map((r) => `${r.package} ${r.stream}: ${spoken(r)}`).join(". ");
 }
 
 function receive(message, cached = false) {
@@ -371,7 +378,7 @@ function connect() {
 const stateLegend = (states) => states.map((s) => h("span", { class: `key s-${s}` }, mark(s), STATE_WORDS[s]));
 show("stage-legend", h("p", {}, "One line per build, from the source package through the platforms to the container image. Under each stage: its time so far or in total, and the check's word when there is one (NOTE, WARNING, ERROR). A queued stage waits for a machine; a waiting one for an earlier stage. A stage is not built when the package has no use for it; there is no macOS build for devel. BiocCheck only advises: a build passes whatever it says."),
   h("p", { class: "keys" }, stateLegend(Object.keys(STATE_WORDS))));
-show("recent-legend", h("p", {}, `The marks are the stages in order: ${Object.values(STAGE_NAMES).join(", ")}. Then how long the run took, and whether the registry has the build. "Undelivered" means no receipt after 30 minutes. A machine failure, or a build that did not start, says nothing about the package and is not repeated by itself: a maintainer can build it again. A result is unknown when GitHub did not list the run's jobs within a day.`),
+show("recent-legend", h("p", {}, `Each build with how long its run took, when it ended, and whether the registry has it. Below that, its jobs; one name can stand for two architectures, and shows the worse result. "Undelivered" means no receipt after 30 minutes. A machine failure, or a build that did not start, says nothing about the package and is not repeated by itself: a maintainer can build it again. A result is unknown when GitHub did not list the run's jobs within a day.`),
   h("p", { class: "keys" }, stateLegend(["passed", "advice", "failed", "lost", "none"])));
 show("signal-legend", h("p", {}, "New branch heads, newest first, and the signal that found each one first."),
   h("p", { class: "keys" }, h("span", { class: "key" }, mark("feed"), "feed, read every 5 minutes"), h("span", { class: "key" }, mark("sweep"), "sweep of all branches, every 4 hours"), h("span", { class: "key" }, mark("dispatch"), "look at git just before a build is sent"), h("span", { class: "key" }, mark("manual"), "by hand")));
