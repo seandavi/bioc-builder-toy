@@ -209,7 +209,7 @@ function drawStatus() {
   const t = state.today;
   const counts = t && (dry
     ? [[t.commits, "commit", "commits"], [t.would_build, "would build"]]
-    : [[t.commits, "commit", "commits"], [t.started, "started"], [t.passed, "passed"], [t.failed, "failed"], [t.infrastructure, "machine failure", "machine failures"], [t.undelivered, "undelivered"]]);
+    : [[t.commits, "commit", "commits"], [t.started, "started"], [t.passed + t.failed, "finished"], [t.failed, "with a failed job", "with failed jobs"], [t.infrastructure, "machine failure", "machine failures"], [t.undelivered, "undelivered"]]);
   show("vitals",
     vital("Commit feeds read", checked ? clock("ago", checked) : "not yet", checked ? `, every ${span(s.feed_every)}` : ""),
     vital("Sweep of every branch", ...sweep),
