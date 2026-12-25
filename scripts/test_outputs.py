@@ -47,6 +47,7 @@ def run(jobs, logs={}, zips={}, size=None, spoil=False, free=1 << 40, have=False
     """Stages the outputs of jobs {id: artifact id or None}, with `free` bytes left on the disk.
     `have`: the zips were
     downloaded before. Returns (file name -> text, printed)."""
+    record.waited = 0
     outputs.shutil.disk_usage = lambda path: SimpleNamespace(free=free)
     digest = lambda b: f"sha256:{hashlib.sha256(b).hexdigest()}"
     with tempfile.TemporaryDirectory() as tmp:
@@ -101,6 +102,12 @@ assert check(CHECKED, have=True) == check(CHECKED) and len(check(CHECKED, have=T
 slept.clear()
 got, printed = check(CHECKED, have=True, limited=True)
 assert set(got) == {"1.check.gz"} and "no log output" in printed and not slept, (printed, slept)
+
+# a limit that ends soon is waited for, and all logs together wait 5 minutes at most
+until_reset, record.until_reset = record.until_reset, lambda n: 100
+got, printed = run({1: None, 2: None, 3: None}, {1: b"x"}, limited=True)
+assert got == {} and slept == [100, 100, 100], slept
+record.until_reset = until_reset
 
 # whatever is missing or odd is a warning, and the rest still goes
 got, printed = run({1: None, 2: 10, 3: 11}, {1: b"one", 3: b"three"}, {11: zipped({"build.log": b"x"})})

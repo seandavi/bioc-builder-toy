@@ -45,7 +45,7 @@ CONCLUDE = re.compile(r"Conclude: (?P<config>[^:]+): (?P<r>\d+\.\d+\.\d+)?: "
 SOURCE = re.compile(r"Source: (?P<artifact>\d+): (?P<sha256>[0-9a-f]{64})", re.A)
 PACKAGE_FILE = re.compile(r"\.(tar\.\w+|tgz|zip)$", re.I)
 MAX_BYTES = 1 << 30  # of an artifact or a package file; the registry has its own, lower limit
-PATIENCE = 2 * 3600  # seconds one request may wait for GitHub's rate limits, which are by the hour
+PATIENCE = 2 * 3600  # seconds to wait for GitHub's rate limits, which are by the hour: in all, below the steps' limits
 LIMITED = re.compile(r"rate limit|HTTP 429", re.I)  # in what gh prints
 # The artifacts this workflow's jobs make. A package can upload others, and download-artifact makes a
 # directory of an artifact's name.
@@ -244,9 +244,13 @@ def until_reset(n):
     return 60 * 2 ** n + random.uniform(0, 60)
 
 
-def patiently(ask, patience=PATIENCE):
+waited = 0  # of the patience, by all requests together
+
+
+def patiently(ask):
     """Whether GitHub answered. ask() is one try, and returns (whether it did, what gh printed)."""
-    waits, waited, limited = [5, 20], 0, 0
+    global waited
+    waits, limited = [5, 20], 0
     while True:
         ok, said = ask()
         if ok:
@@ -255,9 +259,9 @@ def patiently(ask, patience=PATIENCE):
         if LIMITED.search(said):
             wait = until_reset(limited)
             limited += 1
-            waited += wait
-            if waited > patience:
+            if waited + wait > PATIENCE:
                 return False
+            waited += wait
             print(f"GitHub's rate limit is reached: waiting {wait / 60:.0f} minutes", file=sys.stderr, flush=True)
         elif waits:
             wait = waits.pop(0)

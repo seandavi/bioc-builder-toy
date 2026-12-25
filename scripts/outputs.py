@@ -30,6 +30,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+import record as shared
 from record import MAX_BYTES, Rejected, downloaded, fetch, gh, members, patiently
 
 CHECK = re.compile(r"00check\.log|00install\.out|00BiocCheck\.log|build\.log|.+\.(Rout|fail)", re.S)
@@ -38,7 +39,7 @@ CHECK_TEXT = 16_000_000  # of a job's check output, as JSON
 CHECK_FILE = 4_000_000  # of one file in it
 LOG_TEXT = 250_000_000  # of a log before gzip: ours, for memory. The longest seen from r-universe had 226 MB
 SMALLEST = 1000  # a limit below this is no text worth sending
-PATIENCE = 300  # seconds a log may wait for GitHub's rate limits: the package files wait for this job
+shared.PATIENCE = 300  # seconds in all to wait for GitHub's rate limits: the package files wait for this job
 RESERVE = 2 << 30  # bytes of disk to leave free
 
 
@@ -82,7 +83,7 @@ def log(api, job):
             said.seek(0)
             return ok, said.read().decode("utf-8", "replace")
 
-    if not patiently(ask, PATIENCE):
+    if not patiently(ask):
         raise Rejected("GitHub did not give it")
     while len(packed := gzip.compress(text, 6)) > LOG_GZIPPED:
         text, _ = shorten(io.BytesIO(text), len(text) // 2, size)

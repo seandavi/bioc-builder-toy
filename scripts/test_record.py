@@ -228,8 +228,9 @@ OTHER = "gh: Server Error (HTTP 502)\n"
 # what happens -> (what gh is refused with at first, whether the zips were downloaded before)
 for broken, (refuse, have) in {None: ("", True), "api": ("", False), "missing": ("", False), "changed": ("", False), "spoiled": ("", True),
                                "hour": (PRIMARY, True), "secondary": (SECONDARY * 2, True), "server": (OTHER * 2, True),
-                               "down": (OTHER * 3, True), "never": (PRIMARY * 9, True)}.items():
+                               "down": (OTHER * 3, True), "never": (PRIMARY * 9, True), "again": (PRIMARY + OTHER + PRIMARY, True)}.items():
     slept.clear()
+    script.waited = 0
     with tempfile.TemporaryDirectory() as tmp:
         listed = [{**a, "size_in_bytes": len(z), "digest": f"sha256:{sha(z)}"} for a, z in ARTIFACTS.values()]
         lines = lambda items: "".join(json.dumps(i) + "\n" for i in items)
@@ -272,6 +273,8 @@ for broken, (refuse, have) in {None: ("", True), "api": ("", False), "missing": 
             assert len(slept) == 1 and 2990 < slept[0] < 3130, slept
         if broken == "secondary":
             assert len(slept) == 2 and 60 <= slept[0] <= 120 <= slept[1] <= 180, slept
+        if broken == "again":  # both waits count, whichever request they are for
+            assert len(slept) == 3 and script.waited > 6000, slept
         if broken == "never":
             assert sum(slept) <= script.PATIENCE, slept
         if broken in ("server", "down"):

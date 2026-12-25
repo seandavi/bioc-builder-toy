@@ -136,7 +136,8 @@ start a new one.
 `summary` asks GitHub's API for the run's jobs and artifacts and for each job's log: about 10 requests. All
 runs of this repository share one hourly limit. GitHub documents 1,000 requests, or 15,000 in an Enterprise
 organization; on 2026-12-25 its answers said 5,000 here, and counted the logs apart from the rest. So the
-artifacts are downloaded with `actions/download-artifact`, which does not count. When the limit is reached, `summary` waits for up to 2 hours and then goes on, so the build is late and not lost.
+artifacts are downloaded with `actions/download-artifact`, which does not count. When the limit is reached,
+`summary` waits for up to 2 hours and then goes on, so the build is late and not lost.
 
 Only a source job that failed makes a `failed:source` record. When an artifact cannot be downloaded,
 or is not what its job should have made, `summary` fails and there is no record.
@@ -175,8 +176,8 @@ Longer text loses its middle, and a line in it says how many bytes. The limits a
 They never hold up the package files. `summary` collects them after it has uploaded `delivery`, and `push`
 downloads and sends them, in at most 5 minutes, after it has uploaded `receipt`. Each of these steps may fail
 or run out of time, and the run still ends green with its receipt. What would leave less than 2 GB of the
-runner's disk free is not collected. A log waits for GitHub's rate limit for 5 minutes at most, and is left
-out after that: re-run `summary` to send it.
+runner's disk free is not collected. The logs together wait for GitHub's rate limit for 5 minutes at most,
+and are left out after that: re-run `summary` to send them.
 
 `receipt` is from before they are sent, so its `outputs_missing` lists every log. Artifact `outputs-receipt`
 is the registry's answer after them, and lists the logs it still lacks. There is none if the sending was cut
