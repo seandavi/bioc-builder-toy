@@ -208,15 +208,29 @@ for files, digest, why in (({SOURCE: b"source", "build.log": b"x", "scripts/reco
 
 # the whole script, with a `gh` that answers from files: a download that fails, or is not what GitHub
 # listed, leaves no record; it is not taken for a failed build
-script.time.sleep = lambda seconds: None
+PATH = os.environ["PATH"]
+slept = []
+script.time.sleep = slept.append
 FAKE_GH = """#!/bin/sh
+echo "$2" >> "$FAKE/asked"
+if [ "$2" = rate_limit ]; then cat "$FAKE/rate"; exit; fi
+if [ -s "$FAKE/refuse" ]; then
+  head -n 1 "$FAKE/refuse" >&2; sed -i 1d "$FAKE/refuse"; echo '{"message": "no"}'; exit 1
+fi
 case "$2" in
   */attempts/1/jobs*) cat "$FAKE/jobs" ;;
   */runs/7/artifacts*) cat "$FAKE/artifacts" ;;
   */artifacts/*/zip) f="${2%/zip}"; cat "$FAKE/${f##*/}" ;;
 esac
 """
-for broken in (None, "missing", "changed"):
+PRIMARY, SECONDARY = "gh: API rate limit exceeded for installation. (HTTP 403)\n", "gh: You have exceeded a secondary rate limit. (HTTP 403)\n"
+OTHER = "gh: Server Error (HTTP 502)\n"
+# what happens -> (what gh is refused with at first, whether the zips were downloaded before)
+for broken, (refuse, have) in {None: ("", True), "api": ("", False), "missing": ("", False), "changed": ("", False), "spoiled": ("", True),
+                               "hour": (PRIMARY, True), "secondary": (SECONDARY * 2, True), "server": (OTHER * 2, True),
+                               "down": (OTHER * 3, True), "never": (PRIMARY * 9, True), "again": (PRIMARY + OTHER + PRIMARY, True)}.items():
+    slept.clear()
+    script.waited = 0
     with tempfile.TemporaryDirectory() as tmp:
         listed = [{**a, "size_in_bytes": len(z), "digest": f"sha256:{sha(z)}"} for a, z in ARTIFACTS.values()]
         lines = lambda items: "".join(json.dumps(i) + "\n" for i in items)
@@ -225,18 +239,52 @@ for broken in (None, "missing", "changed"):
         for id, (_, z) in ARTIFACTS.items():
             Path(tmp, str(id)).write_bytes(z)
         Path(tmp, "gh").chmod(0o755)
+        Path(tmp, "refuse").write_text(refuse)
+        Path(tmp, "rate").write_text(f"{0 if PRIMARY in refuse else 900} {int(script.time.time()) + 3000}\n")
+        zips = Path(tmp, "zips")
+        zips.mkdir()
+        if have:
+            for id, (a, z) in ARTIFACTS.items():
+                Path(zips, a["name"]).mkdir()
+                Path(zips, a["name"], "any name").write_bytes(z + b"x" * (broken == "spoiled"))
         if broken == "missing":
             Path(tmp, "10").unlink()
         if broken == "changed":
             Path(tmp, "10").write_bytes(ARTIFACTS[11][1])
-        os.environ.update(FAKE=tmp, CONTEXT=json.dumps(CTX), PATH=f"{tmp}:{os.environ['PATH']}")
+        os.environ.update(FAKE=tmp, CONTEXT=json.dumps(CTX), PATH=f"{tmp}:{PATH}", GITHUB_OUTPUT=f"{tmp}/output",
+                          GITHUB_REPOSITORY="o/toy", GITHUB_RUN_ID="7", GITHUB_RUN_ATTEMPT="1")
         out = Path(tmp, "out")
         try:
-            script.main(out)
+            script.list_run(Path(tmp, "listing"))
+            assert Path(tmp, "output").read_text() == "ids=10,11,12,13\n"
+            script.write(Path(tmp, "listing"), zips, out)
         except Rejected as e:
-            assert broken and {"missing": "did not give", "changed": "digest"}[broken] in str(e), e
+            assert {"missing": "did not give", "changed": "digest", "down": "did not give", "never": "did not give"}[broken] in str(e), e
             assert not (out / "record.json").exists()
         else:
-            assert not broken and json.loads((out / "record.json").read_text())["status"] == "ok"
+            assert broken not in ("missing", "changed", "down", "never")
+            asked = Path(tmp, "asked").read_text().splitlines()
+            zipped = [a for a in asked if a.endswith("/zip")]
+            assert len(zipped) == (3 if broken in ("api", "spoiled") else 0), asked  # else nothing but the two lists
+            assert broken or len(asked) == 2, asked
+            assert json.loads((out / "record.json").read_text())["status"] == "ok"
             assert (out / "files" / "package-source" / SOURCE).read_bytes() == b"source"
+        if broken == "hour":
+            assert len(slept) == 1 and 2990 < slept[0] < 3130, slept
+        if broken == "secondary":
+            assert len(slept) == 2 and 60 <= slept[0] <= 120 <= slept[1] <= 180, slept
+        if broken == "again":  # both waits count, whichever request they are for
+            assert len(slept) == 3 and script.waited > 6000, slept
+        if broken == "never":
+            assert sum(slept) <= script.PATIENCE, slept
+        if broken in ("server", "down"):
+            assert slept == [5, 20], slept
+
+# what to download: only what a job says it made, under a name this workflow gives, and of a size we take
+sized = [{**a, "size_in_bytes": 1} for a, _ in ARTIFACTS.values()]
+assert script.to_download(JOBS, sized) == [10, 11, 12, 13]
+assert script.to_download(JOBS[:2], sized) == [10]
+assert script.to_download([], sized) == []
+for change in ({"name": "../scripts"}, {"name": ".."}, {"name": "package-../x"}, {"name": "scripts"}, {"size_in_bytes": script.MAX_BYTES + 1}, {"expired": True}):
+    assert script.to_download(JOBS, [{**sized[0], **change}, *sized[1:]]) == [11, 12, 13], change
 print("ok")
