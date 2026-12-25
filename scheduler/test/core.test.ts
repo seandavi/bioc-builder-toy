@@ -170,7 +170,7 @@ test("first sight is a baseline; a new commit would build once, whoever finds it
 
 test("the feed is a hint: git decides, and a wrong hint is looked up once", async () => {
   const w = new World();
-  await w.pass(HOUR);
+  await w.pass(10 * MINUTE); // the next sweep starts after what is counted here
   w.feed = [{ package: "limma", sha: sha("9") }]; // e.g. an older commit with a later date
   const before = w.gitRequests;
   await w.pass(30 * MINUTE);
@@ -275,6 +275,20 @@ test("never more active runs than the setting; paused holds all but manual build
   w.core.setSettings({ mode: "live" });
   await w.pass(MINUTE);
   assert.equal(w.dispatches.length, 2);
+});
+
+test("the queue: by hand first, then new commits, then what repeats a commit, on the page too", async () => {
+  const w = await live();
+  w.core.setSettings({ max_active: 0 });
+  await w.core.bumpEpoch("release", 1); // limma
+  await w.pass(MINUTE);
+  w.devel.limma = sha("d");
+  await w.pass(2 * HOUR); // within one sweep, without the feed
+  await w.core.buildNow("edgeR", "devel");
+  assert.deepEqual((w.core.snapshot() as any).queue.map((a: any) => a.reason), ["manual", "commit", "epoch"]);
+  w.core.setSettings({ max_active: 3 });
+  await w.pass(MINUTE);
+  assert.deepEqual(sent(w), ["edgeR b", "limma d", "limma c"]);
 });
 
 test("an unanswered dispatch that did start is adopted, not repeated", async () => {
@@ -574,15 +588,15 @@ test("feed: entries git cannot confirm do not keep the others waiting, and are d
   const w = new World();
   const many = Array.from({ length: 60 }, (_, i) => `p${i}`);
   for (const p of many) w.devel[p] = sha("1");
-  await w.pass(HOUR);
+  await w.pass(10 * MINUTE); // the next sweep starts after what is counted here
   for (const p of many) w.devel[p] = sha("2");
   w.feed = many.map((p) => ({ package: p, sha: sha("2") }));
   w.gitBroken = (pkg) => Number(pkg.slice(1)) < 50; // as many as one check looks up
   await w.pass(10 * MINUTE);
   assert.equal(w.decisions("would-build").length, 10);
-  await w.pass(30 * MINUTE);
+  await w.pass(20 * MINUTE);
   const before = w.gitRequests;
-  await w.pass(30 * MINUTE);
+  await w.pass(20 * MINUTE);
   assert.equal(w.gitRequests, before);
 });
 

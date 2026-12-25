@@ -36,7 +36,8 @@ const DAY = 24 * HOUR;
 // Politeness to git.bioconductor.org: 5 requests at a time, 100 per alarm, a pause between alarms.
 // A sweep of 2,545 packages takes about 12 minutes.
 const FEED_EVERY = 5 * MINUTE;
-const SWEEP_EVERY = 4 * HOUR;
+/** From the end of one sweep to the start of the next. The feeds lag by an hour or more, so most commits are found by a sweep. */
+const SWEEP_EVERY = HOUR;
 const SWEEP_BATCH = 100;
 const SWEEP_PAUSE = 20 * SECOND;
 const GIT_CONCURRENCY = 5;
@@ -52,6 +53,9 @@ const FEED_MISS_AFTER = HOUR;
 const REBUILDS_EVERY = 5 * MINUTE;
 /** Most builds of one commit for its dependencies' sake: a bound in case they never stop changing. */
 export const REBUILDS_PER_COMMIT = 5;
+
+/** By hand first, then new commits, then what repeats a commit (a dependency's new version, a new epoch); oldest first in each. */
+const QUEUE_ORDER = "reason <> 'manual', reason <> 'commit', queued_at";
 
 const DISPATCH_TIMEOUT = 20 * SECOND;
 /** How long an unanswered dispatch may take to show up as a run before a person has to look. */
@@ -529,7 +533,7 @@ export class SchedulerCore {
       const { deferred, after, failures, ...result } = sweep;
       this.put("last_sweep", { ...result, finished_at: this.deps.now() });
       this.sql("DELETE FROM kv WHERE key = 'sweep'");
-      this.put("next_sweep", Math.max(sweep.started_at + SWEEP_EVERY, this.deps.now() + HOUR));
+      this.put("next_sweep", this.deps.now() + SWEEP_EVERY);
       // Read the feeds in full next time, to compare them with the heads just seen.
       for (const s of STREAMS) this.put(`feed_${s}`, { ...this.get<object>(`feed_${s}`), etag: null });
     }
@@ -683,7 +687,7 @@ export class SchedulerCore {
     return (this.sql(
       `SELECT * FROM attempts q WHERE state = 'queued' AND coalesce(next_check, 0) <= ? ${paused ? "AND reason = 'manual'" : ""}
          AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.package = q.package AND a.branch = q.branch AND a.state IN ('dispatching', 'review', 'running'))
-       ORDER BY reason <> 'manual', queued_at LIMIT 1`, this.deps.now())[0] as Attempt) ?? null;
+       ORDER BY ${QUEUE_ORDER} LIMIT 1`, this.deps.now())[0] as Attempt) ?? null;
   }
 
   private async dispatchQueue() {
@@ -1186,7 +1190,7 @@ export class SchedulerCore {
       },
       inflight: active.map(withCells),
       review: review.map(shown),
-      queue: attempts("state = 'queued' ORDER BY reason <> 'manual', queued_at LIMIT 100").map((a) => ({
+      queue: attempts(`state = 'queued' ORDER BY ${QUEUE_ORDER} LIMIT 100`).map((a) => ({
         ...shown(a),
         waits_for: settings.mode === "dry-run" ? "dry run"
           : review.some(same(a)) ? "a person to review this package's last dispatch"

@@ -13,7 +13,7 @@ builds nothing.
 - **Watches** the packages in Bioconductor's software manifest, on `devel` and the release branch.
   - *Feed*, every 5 minutes: bioconductor.org's commit feeds. An entry is a hint; the scheduler
     asks git for the branch head before it acts.
-  - *Sweep*, every 4 hours: the branch heads of every package on git.bioconductor.org, 5 requests at
+  - *Sweep*, an hour after the last one ended: the branch heads of every package on git.bioconductor.org, 5 requests at
     a time, 100 packages per alarm. It takes about 11 minutes and finds what the feed missed. If most
     of a batch fails, the sweep tries it three times, 10 minutes apart, then goes on and returns to
     it at the end. Packages it could not read are counted and named on the page.
@@ -31,6 +31,7 @@ builds nothing.
     A manual build that has not started follows the branch to the newer commit.
 - **Dispatches** `build-package.yml` on `main`, only in live mode, for every
   package in the manifest except those in [`skip-list.json`](skip-list.json). One run at a time per package and branch.
+  - Builds asked for by hand go first, then new commits, then rebuilds for a dependency or an epoch.
   - Just before it sends a build, the scheduler asks git for the branch head. If that is a newer
     commit, the newer one is built instead. If git does not answer or has no such branch, nothing is
     sent and it asks again 5 minutes later.
