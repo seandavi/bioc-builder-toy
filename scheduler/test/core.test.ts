@@ -1285,3 +1285,30 @@ test("no rebuild of what passed, of a machine failure or in a dry run; a registr
   await w.pass(HOUR);
   assert.equal(w.runs.length, 3);
 });
+
+test("a rebuild that never started can be asked for again, and does not start once the failed run has passed", async () => {
+  const w = await live();
+  await w.core.buildNow("limma", "devel");
+  await w.pass(MINUTE);
+  const run = w.runs.at(-1)!;
+  w.finish(run, "failure", ownError);
+  await w.pass(5 * MINUTE);
+  w.core.setSettings({ paused: true });
+  w.rebuilds["3.25"] = [{ package: "limma", commit: sha("a"), build_id: `${run.id}-1`, because: [] }];
+  await w.pass(10 * MINUTE);
+  assert.equal(w.attempts().filter((a) => a.state === "queued").length, 1, "queued once");
+  w.devel.limma = sha("d");
+  await w.pass(5 * HOUR);
+  w.devel.limma = sha("a");
+  await w.pass(5 * HOUR);
+  assert.deepEqual(w.attempts().filter((a) => a.state === "queued").map((a) => [a.sha[0], a.reason]), [["a", "dependency"]]);
+
+  Object.assign(run, { run_attempt: 2, status: "queued", conclusion: null });
+  w.core.onRun(run);
+  w.finish(run, "success");
+  await w.pass(5 * MINUTE);
+  w.core.setSettings({ paused: false });
+  await w.pass(HOUR);
+  assert.equal(w.runs.length, 1);
+  assert.match(w.decisions("superseded")[0]!.detail, /not a failed one now/);
+});

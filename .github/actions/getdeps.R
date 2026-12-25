@@ -90,6 +90,10 @@ if(R.version$platform == "x86_64-w64-mingw32"){
 options(install.packages.check.source = NULL)
 options("install.packages.compile.from.source"="interactive")
 use_candidates() # Local change: from here on only source packages are installed
+if(arm_windows){
+  missingdeps <- setdiff(pkg_deps, row.names(installed.packages()))
+  if(length(missingdeps)) install.packages(missingdeps, type = 'source')
+}
 update.packages(oldPkgs = pkg_deps, type = 'source', ask = FALSE)
 
 # Delete temp files

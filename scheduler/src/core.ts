@@ -167,6 +167,9 @@ const ms = (iso: string | null | undefined): number | null => {
   const t = Date.parse(iso ?? "");
   return Number.isNaN(t) ? null : t;
 };
+const isFailed = (att: Attempt) => att.state === "finished" && att.verdict === "failed";
+/** As the registry names a build. */
+const buildId = (att: Attempt) => `${att.run_id}-${att.run_attempt}`;
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 200);
 
 async function pool<T>(items: T[], size: number, work: (item: T) => Promise<void>): Promise<void> {
@@ -613,15 +616,21 @@ export class SchedulerCore {
       }
       const branch = this.branch(stream);
       for (const b of builds) {
-        const last = this.sql("SELECT * FROM attempts WHERE package = ? AND branch = ? AND state <> 'superseded' ORDER BY queued_at DESC, rowid DESC LIMIT 1", b.package, branch)[0] as Attempt | undefined;
-        if (!last || last.state !== "finished" || last.verdict !== "failed" || `${last.run_id}-${last.run_attempt}` !== b.build_id || last.sha !== b.commit || this.stale(last)) continue;
+        const last = this.lastSent(b.package, branch);
+        if (!last || !isFailed(last) || buildId(last) !== b.build_id || last.sha !== b.commit || this.stale(last)) continue;
+        if (this.sql("SELECT 1 FROM attempts WHERE package = ? AND branch = ? AND state = 'queued'", b.package, branch).length) continue;
         const before = this.sql("SELECT count(*) AS n FROM build_keys WHERE package = ? AND branch = ? AND sha = ? AND claim LIKE 'after %'", b.package, branch, last.sha)[0]!.n;
-        if (before >= REBUILDS_PER_COMMIT || !this.claim(last, `after ${b.build_id}`)) continue;
+        if (before >= REBUILDS_PER_COMMIT || this.sql("SELECT 1 FROM build_keys WHERE package = ? AND branch = ? AND sha = ? AND claim = ?", b.package, branch, last.sha, `after ${b.build_id}`).length) continue;
         const why = b.because.map((d) => `${d.package} ${d.version}`).join(", ").slice(0, 200);
         this.enqueue({ package: b.package, stream, branch, sha: last.sha, epoch: last.epoch, reason: "dependency", signal: "registry" }, why);
       }
     }
     if (failures.length) throw new Error(failures.join("; "));
+  }
+
+  /** The newest build of a package and branch that is more than an entry in the queue. */
+  private lastSent(pkg: string, branch: string): Attempt | undefined {
+    return this.sql("SELECT * FROM attempts WHERE package = ? AND branch = ? AND state NOT IN ('queued', 'superseded') ORDER BY queued_at DESC, rowid DESC LIMIT 1", pkg, branch)[0] as Attempt | undefined;
   }
 
   private enqueue(about: Wanted, why = ""): string {
@@ -715,8 +724,12 @@ export class SchedulerCore {
    */
   private async dispatch(att: Attempt) {
     const now = this.deps.now();
-    const claimed = this.claim(att, "auto");
-    if (!claimed && att.reason !== "manual" && att.reason !== "dependency") return this.supersede(att, "this commit was already sent once");
+    // One for a dependency repeats the build that failed, which may have been run again and passed since.
+    const failed = att.reason === "dependency" ? this.lastSent(att.package, att.branch) : undefined;
+    if (att.reason === "dependency" && !(failed && isFailed(failed) && failed.sha === att.sha)) return this.supersede(att, "the build it was to repeat is not a failed one now");
+    const claim = failed ? (`after ${buildId(failed)}` as const) : "auto";
+    const claimed = this.claim(att, claim);
+    if (!claimed && att.reason !== "manual") return this.supersede(att, "this commit was already sent once");
     this.sql("UPDATE attempts SET state = 'dispatching', dispatched_at = ?, detail = NULL, next_check = ? WHERE id = ?", now, now + MINUTE, att.id);
     this.changed();
     let res: Response;
@@ -742,7 +755,7 @@ export class SchedulerCore {
     if ([401, 403, 404, 429].includes(res.status)) {
       // The credential or a rate limit, not this build: keep the queue as it is and wait.
       this.sql("UPDATE attempts SET state = 'queued', dispatched_at = NULL, next_check = NULL WHERE id = ? AND state = 'dispatching'", att.id);
-      if (claimed) this.sql("DELETE FROM build_keys WHERE package = ? AND branch = ? AND sha = ? AND epoch = ? AND claim = 'auto'", att.package, att.branch, att.sha, att.epoch);
+      if (claimed) this.sql("DELETE FROM build_keys WHERE package = ? AND branch = ? AND sha = ? AND epoch = ? AND claim = ?", att.package, att.branch, att.sha, att.epoch, claim);
       this.put("github_hold", { until: Math.max(this.deps.now() + 10 * MINUTE, this.hold()?.until ?? 0), message: detail });
       return;
     }
