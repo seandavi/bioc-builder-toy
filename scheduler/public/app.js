@@ -381,7 +381,7 @@ show("stage-legend", h("p", {}, "One line per build, from the source package thr
 show("recent-legend", h("p", {}, `Each build with how long its run took, when it ended, and whether the registry has it. Below that, its jobs; one name can stand for two architectures, and shows the worse result. "Undelivered" means no receipt after 30 minutes. A machine failure, or a build that did not start, says nothing about the package and is not repeated by itself: a maintainer can build it again. A result is unknown when GitHub did not list the run's jobs within a day.`),
   h("p", { class: "keys" }, stateLegend(["passed", "advice", "failed", "lost", "none"])));
 show("signal-legend", h("p", {}, "New branch heads, newest first, and the signal that found each one first."),
-  h("p", { class: "keys" }, h("span", { class: "key" }, mark("feed"), "feed, read every 5 minutes"), h("span", { class: "key" }, mark("sweep"), "sweep of all branches, every 4 hours"), h("span", { class: "key" }, mark("dispatch"), "look at git just before a build is sent"), h("span", { class: "key" }, mark("manual"), "by hand")));
+  h("p", { class: "keys" }, h("span", { class: "key" }, mark("feed"), "feed, read every 5 minutes"), h("span", { class: "key" }, mark("sweep"), "sweep of all branches, an hour after the last one"), h("span", { class: "key" }, mark("dispatch"), "look at git just before a build is sent"), h("span", { class: "key" }, mark("manual"), "by hand")));
 
 setInterval(() => {
   for (const el of document.querySelectorAll("time[data-since], time[data-ago], time[data-until]")) setClock(el);
