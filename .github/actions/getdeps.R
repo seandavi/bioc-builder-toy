@@ -1,3 +1,9 @@
+# Local change: the registry's candidates come first. Not yet on Windows on ARM: R asks there for the directory of
+# x86_64 binaries, which is what the candidates have in it.
+source(file.path(dirname(sub("^--file=", "", grep("^--file=", commandArgs(), value = TRUE))), "candidates.R"))
+arm_windows <- R.version$platform == "aarch64-w64-mingw32"
+if(!arm_windows) use_candidates()
+
 cat('::group::Show build environment\n')
 cat(Sys.which('gcc'), "\n")
 invisible(system("gcc --version"))
@@ -83,6 +89,7 @@ if(R.version$platform == "x86_64-w64-mingw32"){
 # Update pre-installed and outdated binary packages
 options(install.packages.check.source = NULL)
 options("install.packages.compile.from.source"="interactive")
+use_candidates() # Local change: from here on only source packages are installed
 update.packages(oldPkgs = pkg_deps, type = 'source', ask = FALSE)
 
 # Delete temp files
