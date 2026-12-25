@@ -133,6 +133,11 @@ again and made nothing has no file, whatever its earlier attempt left in the run
 package was built again and an inherited binary is from the earlier one, `summary` refuses the run:
 start a new one.
 
+`summary` asks GitHub's API for the run's jobs and artifacts and for each job's log: about 10 requests. All
+runs of this repository share one hourly limit (1,000 requests, or 15,000 in an Enterprise organization), so
+the artifacts are downloaded with `actions/download-artifact`, which does not count. When the limit is
+reached, `summary` waits for up to 2 hours and then goes on, so the build is late and not lost.
+
 Only a source job that failed makes a `failed:source` record. When an artifact cannot be downloaded,
 or is not what its job should have made, `summary` fails and there is no record.
 
@@ -170,7 +175,8 @@ Longer text loses its middle, and a line in it says how many bytes. The limits a
 They never hold up the package files. `summary` collects them after it has uploaded `delivery`, and `push`
 downloads and sends them, in at most 5 minutes, after it has uploaded `receipt`. Each of these steps may fail
 or run out of time, and the run still ends green with its receipt. What would leave less than 2 GB of the
-runner's disk free is not collected.
+runner's disk free is not collected. A log waits for GitHub's rate limit for 5 minutes at most, and is left
+out after that: re-run `summary` to send it.
 
 `receipt` is from before they are sent, so its `outputs_missing` lists every log. Artifact `outputs-receipt`
 is the registry's answer after them, and lists the logs it still lacks. There is none if the sending was cut
@@ -189,7 +195,7 @@ is that **one package cannot affect another package's build**. So:
 - The commit, package, version, R line, image and distribution are decided in `resolve`, before
   package code runs. It reads `DESCRIPTION` as text and accepts only plain values.
 - `summary` finds each job's artifact by the id in that job's step list, as GitHub's API reports it,
-  and checks its name, time and digest. It copies one file of one exact name out of the zip, without
+  and checks its name, time and digest. Only artifacts with a name this workflow gives are downloaded. It copies one file of one exact name out of the zip, without
   unpacking the rest. A link, a path that leads outside, or a second package file refuses the artifact.
 - The source job's outputs, an artifact id and a sha256, say what the source package is. Every other job
   takes that one file, checked, to a directory of its own (`.github/actions/get-source`), and nothing

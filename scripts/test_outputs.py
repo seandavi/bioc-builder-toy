@@ -16,8 +16,12 @@ from types import SimpleNamespace
 import outputs
 import record
 
-outputs.time.sleep = lambda seconds: None  # record.py's too
+slept = []
+record.time.sleep = slept.append
 FAKE_GH = """#!/bin/sh
+echo "$*" >> "$FAKE/asked"
+if [ "$2" = rate_limit ]; then echo "0 9999999999"; exit; fi
+if [ -e "$FAKE/limited" ]; then echo "gh: API rate limit exceeded (HTTP 403)" >&2; exit 1; fi
 case "$*" in
   "api --allow-escape-sequences repos/o/toy/actions/jobs/"*/logs) f="${3%/logs}"; exec cat "$FAKE/log-${f##*/}" ;;
   "api repos/o/toy/actions/artifacts/"*/zip) f="${2%/zip}"; exec cat "$FAKE/zip-${f##*/}" ;;
@@ -39,9 +43,10 @@ def zipped(files, compression=zipfile.ZIP_DEFLATED):
     return buf.getvalue()
 
 
-def run(jobs, logs={}, zips={}, size=None, spoil=False, free=1 << 40):
+def run(jobs, logs={}, zips={}, size=None, spoil=False, free=1 << 40, have=False, limited=False):
     """Stages the outputs of jobs {id: artifact id or None}, with `free` bytes left on the disk.
-    Returns (file name -> text, printed)."""
+    `have`: the zips were
+    downloaded before. Returns (file name -> text, printed)."""
     outputs.shutil.disk_usage = lambda path: SimpleNamespace(free=free)
     digest = lambda b: f"sha256:{hashlib.sha256(b).hexdigest()}"
     with tempfile.TemporaryDirectory() as tmp:
@@ -53,6 +58,11 @@ def run(jobs, logs={}, zips={}, size=None, spoil=False, free=1 << 40):
         for id, z in zips.items():
             (tmp / f"zip-{id}").write_bytes(z + b"x" * spoil)
             (tmp / f"listed-{id}").write_text(json.dumps({"id": id, "size_in_bytes": size or len(z), "digest": digest(z)}))
+            if have:
+                (tmp / "zips" / str(id)).mkdir(parents=True)
+                (tmp / "zips" / str(id) / "a.zip").write_bytes(z)
+        if limited:
+            (tmp / "limited").touch()
         os.environ.update(FAKE=str(tmp), PATH=f"{tmp}:{PATH}")
         out = tmp / "outputs"
         rec = json.dumps({"builder": {"gh_repo": "o/toy"}, "jobs": [
@@ -61,7 +71,8 @@ def run(jobs, logs={}, zips={}, size=None, spoil=False, free=1 << 40):
         (tmp / "record.json").write_text(rec)
         printed = io.StringIO()
         with contextlib.redirect_stdout(printed):
-            outputs.main(tmp / "record.json", out)
+            outputs.main(tmp / "record.json", tmp / "zips", out)
+        assert not (have and "artifacts" in (tmp / "asked").read_text()), "nothing the API has to be asked for"
         assert (tmp / "record.json").read_text() == rec, "the record stays as it is"
         lines = printed.getvalue().splitlines()
         assert all(line.startswith("::warning::") for line in lines), "one line each, whatever a package named its files"
@@ -84,6 +95,12 @@ assert texts == {"2.check.gz": {"build.log": "built"}, "4.check.gz": {"00BiocChe
     "00check.log": "* checking ‘demo’ ... OK", "00install.out": "\x1b[1minstalled", "testthat.Rout.fail": "latin1 �", "demo-Ex.Rout": "> 1\n"}}
 assert printed == ""
 assert check({"demo_1.0.tar.gz": b"x", "pkgdata.txt": b"x"}) == ({"1.log.gz": b"log"}, ""), "no check output is nothing to warn about"
+
+# with the zips there, the same; and with no API left, the check output still, after no long wait
+assert check(CHECKED, have=True) == check(CHECKED) and len(check(CHECKED, have=True)[0]) == 2
+slept.clear()
+got, printed = check(CHECKED, have=True, limited=True)
+assert set(got) == {"1.check.gz"} and "no log output" in printed and not slept, (printed, slept)
 
 # whatever is missing or odd is a warning, and the rest still goes
 got, printed = run({1: None, 2: 10, 3: 11}, {1: b"one", 3: b"three"}, {11: zipped({"build.log": b"x"})})

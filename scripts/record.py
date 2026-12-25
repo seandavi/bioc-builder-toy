@@ -2,7 +2,13 @@
 """Write build record v2 (record.json) for one attempt of a build-package.yml run, and stage the
 package files it names.
 
-Usage: CONTEXT=... GH_TOKEN=... record.py OUT
+Usage: GH_TOKEN=... record.py list LISTING
+       GH_TOKEN=... CONTEXT=... record.py write LISTING ZIPS OUT
+
+`list` saves in LISTING what GitHub's API says of the run's jobs and artifacts, and gives the step output
+`ids`: the artifacts to download to ZIPS, as zips, with GitHub's download-artifact. That does not use the
+API, whose hourly limit all runs of this repository share. `write` asks the API only for a zip that is not
+in ZIPS. When the limit is reached, both wait.
 
 CONTEXT is JSON: `builder`, `repository`, `ref`, `subdir`, `skip`, `resolved`, the outputs of resolve.py, and
 `source`, the source job's outputs `artifact` and `sha256`, which every other job was given.
@@ -24,6 +30,7 @@ import datetime
 import hashlib
 import json
 import os
+import random
 import re
 import stat
 import subprocess
@@ -38,6 +45,11 @@ CONCLUDE = re.compile(r"Conclude: (?P<config>[^:]+): (?P<r>\d+\.\d+\.\d+)?: "
 SOURCE = re.compile(r"Source: (?P<artifact>\d+): (?P<sha256>[0-9a-f]{64})", re.A)
 PACKAGE_FILE = re.compile(r"\.(tar\.\w+|tgz|zip)$", re.I)
 MAX_BYTES = 1 << 30  # of an artifact or a package file; the registry has its own, lower limit
+PATIENCE = 2 * 3600  # seconds one request may wait for GitHub's rate limits, which are by the hour
+LIMITED = re.compile(r"rate limit|HTTP 429", re.I)  # in what gh prints
+# The artifacts this workflow's jobs make. A package can upload others, and download-artifact makes a
+# directory of an artifact's name.
+ARTIFACT = re.compile(r"package-\w[\w.-]*|bioc-checks", re.A)
 CLOCKS = datetime.timedelta(minutes=1)  # GitHub's job and artifact times may disagree by this much
 
 
@@ -219,23 +231,73 @@ def record(ctx, attempts, artifacts, files, fetch):
     }
 
 
+def until_reset(n):
+    """Seconds to wait after the nth answer in a row that a rate limit was reached."""
+    # Asking this is free. Nothing is left: the hourly limit. Otherwise it is one of those GitHub does not
+    # report, and wants a minute or more for. The runs that wait do not all come back at once.
+    asked = subprocess.run(["gh", "api", "rate_limit", "--jq", '.resources.core | "\\(.remaining) \\(.reset)"'],
+                           stdout=subprocess.PIPE, text=True)
+    left, reset = (asked.stdout.split() + ["", ""])[:2]
+    if left == "0" and reset.isdigit():
+        return max(int(reset) - time.time(), 0) + random.uniform(5, 120)
+    return 60 * 2 ** n + random.uniform(0, 60)
+
+
+def patiently(ask, patience=PATIENCE):
+    """Whether GitHub answered. ask() is one try, and returns (whether it did, what gh printed)."""
+    waits, waited, limited = [5, 20], 0, 0
+    while True:
+        ok, said = ask()
+        if ok:
+            return True
+        print(said.strip(), file=sys.stderr)
+        if LIMITED.search(said):
+            wait = until_reset(limited)
+            limited += 1
+            waited += wait
+            if waited > patience:
+                return False
+            print(f"GitHub's rate limit is reached: waiting {wait / 60:.0f} minutes", file=sys.stderr, flush=True)
+        elif waits:
+            wait = waits.pop(0)
+        else:
+            return False
+        time.sleep(wait)
+
+
 def gh(path, *args, stdout=subprocess.PIPE):
-    for wait in (5, 20, None):
-        done = subprocess.run(["gh", "api", path, *args], stdout=stdout)
-        if done.returncode == 0:
-            return done.stdout
-        if wait:
-            time.sleep(wait)
-            if stdout != subprocess.PIPE:
-                stdout.seek(0)
-                stdout.truncate()
-    raise Rejected(f"GitHub did not give {path}")
+    done = None
+
+    def ask():
+        nonlocal done
+        if stdout != subprocess.PIPE:
+            stdout.seek(0)
+            stdout.truncate()
+        done = subprocess.run(["gh", "api", path, *args], stdout=stdout, stderr=subprocess.PIPE)
+        return done.returncode == 0, done.stderr.decode("utf-8", "replace")
+
+    if not patiently(ask):
+        raise Rejected(f"GitHub did not give {path}")
+    return done.stdout
 
 
-def fetch(api, a, directory):
-    """Download the artifact `a`, as the API lists it, and return its zip's path in directory."""
+def downloaded(directory):
+    """Digest -> path of the zips in directory. What they are called there does not matter."""
+    zips = {}
+    for path in Path(directory).rglob("*"):
+        if path.is_file():
+            with open(path, "rb") as f:
+                zips[f"sha256:{hashlib.file_digest(f, 'sha256').hexdigest()}"] = path
+    return zips
+
+
+def fetch(api, a, directory, zips):
+    """The path of the zip of artifact `a`, as the API lists it: in `zips`, or else downloaded to directory."""
     if a["size_in_bytes"] > MAX_BYTES:
         raise Rejected("is too large")
+    if a.get("digest") in zips:
+        return zips[a["digest"]]
+    print(f"artifact {a['id']} is not among the downloaded ones: asking the API", file=sys.stderr)
     path = Path(directory, str(a["id"]))
     with open(path, "wb") as f:
         gh(f"{api}/artifacts/{a['id']}/zip", stdout=f)
@@ -245,24 +307,38 @@ def fetch(api, a, directory):
     return path
 
 
-def main(out):
-    ctx = json.loads(os.environ["CONTEXT"])
-    api = f"repos/{ctx['builder']['gh_repo']}/actions"
-    run = f"{api}/runs/{ctx['builder']['run_id']}"
+def to_download(jobs, artifacts):
+    """The ids of the artifacts that `jobs` say they made. record() decides whether that is true."""
+    said = {c["artifact"] for j in jobs for s in j.get("steps") or [] if (c := CONCLUDE.fullmatch(s["name"]))}
+    return [a["id"] for a in artifacts if str(a["id"]) in said and ARTIFACT.fullmatch(a["name"])
+            and a["size_in_bytes"] <= MAX_BYTES and not a.get("expired")]
 
-    def listing(path, key):
+
+def list_run(listing):
+    run = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+
+    def ask(path, key):
         return [json.loads(line) for line in gh(path, "--paginate", "--jq", f".{key}[] | tojson").splitlines()]
 
-    attempts = [listing(f"{run}/attempts/{n}/jobs?per_page=100", "jobs") for n in range(1, ctx["builder"]["run_attempt"] + 1)]
-    artifacts = listing(f"{run}/artifacts?per_page=100", "artifacts")
+    attempts = [ask(f"{run}/attempts/{n}/jobs?per_page=100", "jobs") for n in range(1, int(os.environ["GITHUB_RUN_ATTEMPT"]) + 1)]
+    artifacts = ask(f"{run}/artifacts?per_page=100", "artifacts")
+    Path(listing).write_text(json.dumps({"attempts": attempts, "artifacts": artifacts}))
+    with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+        print(f"ids={','.join(map(str, to_download(attempts[-1], artifacts)))}", file=f)
+
+
+def write(listing, zips, out):
+    ctx = json.loads(os.environ["CONTEXT"])
+    api = f"repos/{ctx['builder']['gh_repo']}/actions"
+    run, have = json.loads(Path(listing).read_text()), downloaded(zips)
     with tempfile.TemporaryDirectory() as tmp:
-        rec = record(ctx, attempts, artifacts, Path(out, "files"), lambda a: fetch(api, a, tmp))
+        rec = record(ctx, run["attempts"], run["artifacts"], Path(out, "files"), lambda a: fetch(api, a, tmp, have))
     Path(out).mkdir(exist_ok=True)
     Path(out, "record.json").write_text(json.dumps(rec, indent=2) + "\n")
 
 
 if __name__ == "__main__":
     try:
-        main(sys.argv[1])
+        {"list": list_run, "write": write}[sys.argv[1]](*sys.argv[2:])
     except Rejected as e:
         sys.exit(f"::error::no build record: {e}")

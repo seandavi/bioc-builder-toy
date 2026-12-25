@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Stage the log and the check output of every job in the build record, for push.py to send.
 
-Usage: GH_TOKEN=... outputs.py RECORD_JSON OUT
+Usage: GH_TOKEN=... outputs.py RECORD_JSON ZIPS OUT
 
-RECORD_JSON is what record.py wrote. Makes the directory OUT and writes, for each job of the record:
+RECORD_JSON is what record.py wrote, and ZIPS has the artifacts it read. Makes the directory OUT and writes, for each job of the record:
 
     OUT/<job_id>.log.gz      the job's log, as GitHub's API gives it
     OUT/<job_id>.check.gz    JSON, file name -> text, of the files in the job's artifact that
@@ -27,11 +27,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import zipfile
 from pathlib import Path
 
-from record import MAX_BYTES, Rejected, fetch, gh, members
+from record import MAX_BYTES, Rejected, downloaded, fetch, gh, members, patiently
 
 CHECK = re.compile(r"00check\.log|00install\.out|00BiocCheck\.log|build\.log|.+\.(Rout|fail)", re.S)
 LOG_GZIPPED = 50_000_000  # bytes of a gzipped log; the registry's limits, this one and the next two
@@ -39,6 +38,7 @@ CHECK_TEXT = 16_000_000  # of a job's check output, as JSON
 CHECK_FILE = 4_000_000  # of one file in it
 LOG_TEXT = 250_000_000  # of a log before gzip: ours, for memory. The longest seen from r-universe had 226 MB
 SMALLEST = 1000  # a limit below this is no text worth sending
+PATIENCE = 300  # seconds a log may wait for GitHub's rate limits: the package files wait for this job
 RESERVE = 2 << 30  # bytes of disk to leave free
 
 
@@ -69,16 +69,21 @@ def shorten(stream, limit, size=None):
 
 def log(api, job):
     """A job's log, gzipped."""
-    for wait in (5, 20, None):
+    text = size = None
+
+    def ask():
+        nonlocal text, size
         # gh refuses a log without the flag, since logs have colors
-        with subprocess.Popen(["gh", "api", "--allow-escape-sequences", f"{api}/jobs/{job['job_id']}/logs"],
-                              stdout=subprocess.PIPE) as p:
+        with tempfile.TemporaryFile() as said, \
+             subprocess.Popen(["gh", "api", "--allow-escape-sequences", f"{api}/jobs/{job['job_id']}/logs"],
+                              stdout=subprocess.PIPE, stderr=said) as p:
             text, size = shorten(p.stdout, LOG_TEXT)
-        if p.returncode == 0:
-            break
-        if not wait:
-            raise Rejected("GitHub did not give it")
-        time.sleep(wait)
+            ok = p.wait() == 0
+            said.seek(0)
+            return ok, said.read().decode("utf-8", "replace")
+
+    if not patiently(ask, PATIENCE):
+        raise Rejected("GitHub did not give it")
     while len(packed := gzip.compress(text, 6)) > LOG_GZIPPED:
         text, _ = shorten(io.BytesIO(text), len(text) // 2, size)
     return packed
@@ -115,27 +120,32 @@ def check_text(archive):
     return None
 
 
-def check(api, job):
+def check(api, job, zips):
     """A job's check output, gzipped, or None."""
     if not job["artifact"]:
         return None
+    if path := zips.get(job["artifact"]["digest"]):
+        raw = check_text(path)
+        return raw and gzip.compress(raw, 6)
     listed = json.loads(gh(f"{api}/artifacts/{job['artifact']['id']}"))
     with tempfile.TemporaryDirectory() as tmp:
         need(listed["size_in_bytes"], tmp)
-        raw = check_text(fetch(api, {**listed, "digest": job["artifact"]["digest"]}, tmp))
+        raw = check_text(fetch(api, {**listed, "digest": job["artifact"]["digest"]}, tmp, {}))
     return raw and gzip.compress(raw, 6)
 
 
-def main(record, out):
+def main(record, zips, out):
     rec = json.loads(Path(record).read_text())
     api = f"repos/{rec['builder']['gh_repo']}/actions"
+    have = downloaded(zips)
     directory = Path(out)
     directory.mkdir()
     part = directory / "part"  # so that a step stopped half way leaves no half file under a real name
-    for job in rec["jobs"]:
-        for kind, get in (("log", log), ("check", check)):
+    # The check output first: it is here already, and the logs may have to wait
+    for kind, get in (("check", lambda job: check(api, job, have)), ("log", lambda job: log(api, job))):
+        for job in rec["jobs"]:
             try:
-                if data := get(api, job):
+                if data := get(job):
                     need(len(data), directory)
                     try:
                         part.write_bytes(data)
