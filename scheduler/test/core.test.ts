@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { KEEP_ROWS, SchedulerCore, type GithubRun } from "../src/core.ts";
+import { KEEP_ROWS, REBUILDS_PER_COMMIT, SchedulerCore, type GithubRun } from "../src/core.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -22,6 +22,9 @@ class World {
   /** What GitHub does with a dispatch: start a run and say so, or something worse. */
   onDispatch: (inputs: any) => Response = (inputs) => Response.json({ workflow_run_id: this.start(inputs.run_id).id });
   receipts: Record<string, string> = {};
+  /** What the registry says of failed builds whose dependencies have moved, by Bioconductor version. */
+  rebuilds: Record<string, any[]> = {};
+  registryDown = false;
   /** Packages whose git answer is an HTTP error. */
   gitBroken = (_pkg: string) => false;
   gitRequests = 0;
@@ -75,6 +78,7 @@ class World {
         : pkt(`ERR FATAL: R any packages/${pkg} nobody DENIED by fallthru\n(or you mis-spelled the reponame)\n\n`);
       return new Response(`${pkt("# service=git-upload-pack\n")}0000${body}`, { headers: { "content-type": "application/x-git-upload-pack-advertisement" } });
     }
+    if (url.includes("/api/v1/rebuilds/")) return this.registryDown ? new Response("", { status: 503 }) : Response.json({ builds: this.rebuilds[url.split("/").pop()!] ?? [] });
     if (url.startsWith("https://registry.")) {
       const status = this.receipts[url.split("/").pop()!];
       return status ? Response.json({ status }) : new Response("no", { status: 404 });
@@ -1212,4 +1216,72 @@ test("a database of version 2 gets jobs.queued_at and keeps its jobs", () => {
   const at = new Date(w.now).toISOString();
   w.core.onJob({ id: 9, run_id: 1, run_attempt: 1, name: "build / source", status: "queued", conclusion: null, created_at: at, started_at: at, completed_at: null });
   assert.equal(w.db.prepare("SELECT queued_at FROM jobs WHERE job_id = 9").get()!.queued_at, w.now);
+});
+
+test("a failed build is started again when the registry says a dependency has a new version, once after each failure", async () => {
+  const w = await live();
+  const named = (run: GithubRun, commit = w.devel.limma) => ({ package: "limma", commit, build_id: `${run.id}-${run.run_attempt}`, because: [{ package: "S4Arrays", version: "1.15.6" }] });
+  w.devel.limma = sha("d");
+  await w.core.buildNow("limma", "devel");
+  await w.pass(MINUTE);
+  const first = w.runs.at(-1)!;
+  w.rebuilds["3.25"] = [named(first)];
+  await w.pass(10 * MINUTE);
+  assert.equal(w.runs.length, 1, "not while it runs");
+  w.finish(first, "failure", ownError);
+  await w.pass(10 * MINUTE);
+  assert.deepEqual(sent(w), ["limma d", "limma d"]);
+  assert.equal(w.attempts().at(-1).reason, "dependency");
+  assert.match(w.decisions("queued")[0]!.detail, /: S4Arrays 1\.15\.6$/);
+
+  // The list still names the run before; then the new one fails too, and is not named.
+  const second = w.runs.at(-1)!;
+  w.finish(second, "failure", ownError);
+  await w.pass(HOUR);
+  assert.equal(w.runs.length, 2);
+
+  // Every run named after it failed: up to the bound.
+  for (let i = 0; i < 10; i++) {
+    const last = w.runs.at(-1)!;
+    if (last.status !== "completed") w.finish(last, "failure", ownError);
+    w.rebuilds["3.25"] = [named(last)];
+    await w.pass(20 * MINUTE);
+  }
+  assert.equal(w.runs.length, 1 + REBUILDS_PER_COMMIT);
+
+  // A new commit counts afresh; one that is no longer the head is left alone.
+  w.devel.limma = sha("e");
+  await w.pass(5 * HOUR);
+  const fresh = w.runs.at(-1)!;
+  w.finish(fresh, "failure", ownError);
+  w.rebuilds["3.25"] = [named(fresh, sha("d"))];
+  await w.pass(20 * MINUTE);
+  assert.equal(w.runs.at(-1), fresh);
+  w.rebuilds["3.25"] = [named(fresh)];
+  await w.pass(20 * MINUTE);
+  assert.notEqual(w.runs.at(-1), fresh);
+});
+
+test("no rebuild of what passed, of a machine failure or in a dry run; a registry that is down stops nothing else", async () => {
+  const w = await live();
+  await w.core.buildNow("limma", "devel");
+  await w.core.buildNow("edgeR", "devel");
+  await w.pass(MINUTE);
+  const [passed, lost] = w.runs as [GithubRun, GithubRun];
+  w.finish(passed, "success");
+  w.finish(lost, "cancelled", [{ name: "build / source", conclusion: "cancelled" }]);
+  w.rebuilds["3.25"] = [["limma", "a", passed], ["edgeR", "b", lost]].map(([p, c, r]: any) => ({ package: p, commit: sha(c), build_id: `${r.id}-1`, because: [] }));
+  await w.pass(HOUR);
+  assert.equal(w.runs.length, 2);
+  w.registryDown = true;
+  w.devel.limma = sha("d");
+  await w.pass(5 * HOUR);
+  assert.equal(sent(w).at(-1), "limma d");
+  assert.ok(w.core.snapshot().status.alerts.some((a: string) => a.includes("/rebuilds/")));
+  w.registryDown = false;
+  w.finish(w.runs.at(-1)!, "failure", ownError);
+  w.core.setSettings({ mode: "dry-run" });
+  w.rebuilds["3.25"] = [{ package: "limma", commit: sha("d"), build_id: `${w.runs.at(-1)!.id}-1`, because: [] }];
+  await w.pass(HOUR);
+  assert.equal(w.runs.length, 3);
 });

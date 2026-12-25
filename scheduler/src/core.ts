@@ -25,6 +25,8 @@ const FEEDS: Record<Stream, string> = {
 const manifestUrl = (branch: string) => `https://raw.githubusercontent.com/bioc/manifest/${branch}/software.txt`;
 const CONFIG_URL = "https://bioconductor.org/config.yaml";
 const REGISTRY = "https://registry.bioconductor.org/v1/builds";
+/** Failed builds with a direct dependency that has a new version since; the registry only says so (ADR 0021). */
+const REBUILDS = "https://registry.bioconductor.org/api/v1/rebuilds";
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -46,6 +48,10 @@ const FEED_CONFIRMS = 50;
 const FEED_TRIES = 5;
 /** A head the sweep found counts as missed by the feed after this long. */
 const FEED_MISS_AFTER = HOUR;
+
+const REBUILDS_EVERY = 5 * MINUTE;
+/** Most builds of one commit for its dependencies' sake: a bound in case they never stop changing. */
+export const REBUILDS_PER_COMMIT = 5;
 
 const DISPATCH_TIMEOUT = 20 * SECOND;
 /** How long an unanswered dispatch may take to show up as a run before a person has to look. */
@@ -135,7 +141,7 @@ export interface GithubRun {
 }
 
 /** What found a commit. dispatch: the look at the branch just before a build is sent. */
-type Signal = "feed" | "sweep" | "manual" | "dispatch";
+type Signal = "feed" | "sweep" | "manual" | "dispatch" | "registry";
 type Wanted = Pick<Attempt, "package" | "stream" | "branch" | "sha" | "epoch" | "reason"> & { signal?: Signal };
 
 /** Whether a run is one this scheduler could have started: exactly this workflow, dispatched on main. */
@@ -254,6 +260,7 @@ export class SchedulerCore {
         ["feed", () => this.ifDue("feed", FEED_EVERY, () => this.checkFeeds())],
         ["sweep", () => this.sweepStep()],
         ["follow", () => this.followAttempts()],
+        ["rebuilds", () => this.ifDue("rebuilds", REBUILDS_EVERY, () => this.checkRebuilds())],
         ["dispatch", () => this.dispatchQueue()],
       ];
       const problems = this.get<Record<string, { at: number; message: string }>>("problems") ?? {};
@@ -272,7 +279,7 @@ export class SchedulerCore {
   /** The next time tick() has something to do. */
   nextDue(): number {
     const now = this.deps.now();
-    const due = [this.get<number>("next_config") ?? 0, this.get<number>("next_feed") ?? 0, this.get<number>("next_sweep") ?? 0];
+    const due = [this.get<number>("next_config") ?? 0, this.get<number>("next_feed") ?? 0, this.get<number>("next_sweep") ?? 0, this.get<number>("next_rebuilds") ?? 0];
     // A queued build whose wait is over is due only if it can be sent.
     const check = this.sql("SELECT min(next_check) AS t FROM attempts WHERE state <> 'queued' OR next_check > ?", now)[0]!.t;
     if (check !== null) due.push(check);
@@ -581,20 +588,50 @@ export class SchedulerCore {
     else if (!sent) this.enqueue(about);
   }
 
-  /** Take the only automatic build (or would-build record) there is for a key. False if it is gone. */
-  private claim(key: Pick<Attempt, "package" | "branch" | "sha" | "epoch">, claim: "auto" | "would"): boolean {
+  /** Take the only automatic build (or would-build record, or build after one failed run) there is for a key. False if it is gone. */
+  private claim(key: Pick<Attempt, "package" | "branch" | "sha" | "epoch">, claim: "auto" | "would" | `after ${string}`): boolean {
     return this.sql("INSERT INTO build_keys VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING claim",
       key.package, key.branch, key.sha, key.epoch, claim, this.deps.now()).length === 1;
   }
 
-  private enqueue(about: Wanted): string {
+  /**
+   * Build a failed commit again when a dependency has a new version since. Only what the registry names, and only if
+   * that run is the last this scheduler knows of the branch, it is judged failed, and its commit is still the head.
+   */
+  private async checkRebuilds() {
+    const settings = this.settings;
+    if (settings.mode !== "live") return;
+    const failures: string[] = [];
+    for (const stream of STREAMS) {
+      let builds: { package: string; commit: string; build_id: string; because: { package: string; version: string }[] }[];
+      try {
+        builds = JSON.parse(await this.text(`${REBUILDS}/${settings.versions[stream]}`)).builds;
+        if (!Array.isArray(builds)) throw new Error("the registry's list of rebuilds has no builds");
+      } catch (e) {
+        failures.push(errorText(e));
+        continue;
+      }
+      const branch = this.branch(stream);
+      for (const b of builds) {
+        const last = this.sql("SELECT * FROM attempts WHERE package = ? AND branch = ? AND state <> 'superseded' ORDER BY queued_at DESC, rowid DESC LIMIT 1", b.package, branch)[0] as Attempt | undefined;
+        if (!last || last.state !== "finished" || last.verdict !== "failed" || `${last.run_id}-${last.run_attempt}` !== b.build_id || last.sha !== b.commit || this.stale(last)) continue;
+        const before = this.sql("SELECT count(*) AS n FROM build_keys WHERE package = ? AND branch = ? AND sha = ? AND claim LIKE 'after %'", b.package, branch, last.sha)[0]!.n;
+        if (before >= REBUILDS_PER_COMMIT || !this.claim(last, `after ${b.build_id}`)) continue;
+        const why = b.because.map((d) => `${d.package} ${d.version}`).join(", ").slice(0, 200);
+        this.enqueue({ package: b.package, stream, branch, sha: last.sha, epoch: last.epoch, reason: "dependency", signal: "registry" }, why);
+      }
+    }
+    if (failures.length) throw new Error(failures.join("; "));
+  }
+
+  private enqueue(about: Wanted, why = ""): string {
     // Also the build's correlation id: it comes back in brackets at the end of the run's title.
     const id = `${about.package}-${about.sha.slice(0, 8)}-${crypto.randomUUID().slice(0, 8)}`;
     this.sql(
       "INSERT INTO attempts (id, package, stream, branch, sha, epoch, reason, state, queued_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
       id, about.package, about.stream, about.branch, about.sha, about.epoch, about.reason, this.deps.now(),
     );
-    this.log("queued", { ...about, detail: id });
+    this.log("queued", { ...about, detail: why ? `${id}: ${why}` : id });
     return id;
   }
 
@@ -679,7 +716,7 @@ export class SchedulerCore {
   private async dispatch(att: Attempt) {
     const now = this.deps.now();
     const claimed = this.claim(att, "auto");
-    if (!claimed && att.reason !== "manual") return this.supersede(att, "this commit was already sent once");
+    if (!claimed && att.reason !== "manual" && att.reason !== "dependency") return this.supersede(att, "this commit was already sent once");
     this.sql("UPDATE attempts SET state = 'dispatching', dispatched_at = ?, detail = NULL, next_check = ? WHERE id = ?", now, now + MINUTE, att.id);
     this.changed();
     let res: Response;
