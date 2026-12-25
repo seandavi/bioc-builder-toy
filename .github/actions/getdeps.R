@@ -1,5 +1,5 @@
-# Local change: the registry's candidates come first. Not yet on Windows on ARM: R asks there for the directory of
-# x86_64 binaries, which is what the candidates have in it.
+# Local change: the registry's candidates come first. Not yet on Windows on ARM: the candidates
+# have no binaries for it (R-devel looks for them in bin/windows/clang-aarch64).
 source(file.path(dirname(sub("^--file=", "", grep("^--file=", commandArgs(), value = TRUE))), "candidates.R"))
 arm_windows <- R.version$platform == "aarch64-w64-mingw32"
 if(!arm_windows) use_candidates()
