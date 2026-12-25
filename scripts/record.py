@@ -233,8 +233,9 @@ def record(ctx, attempts, artifacts, files, fetch):
 
 def until_reset(n):
     """Seconds to wait after the nth answer in a row that a rate limit was reached."""
-    # Asking this is free. Nothing is left: the hourly limit. Otherwise it is one of those GitHub does not
-    # report, and wants a minute or more for. The runs that wait do not all come back at once.
+    # Asking this is free. Nothing is left: the hourly limit. Otherwise it is one that this does not show (logs
+    # are counted apart, and there are limits GitHub does not report): a minute, then twice as long each time.
+    # The runs that wait do not all come back at once.
     asked = subprocess.run(["gh", "api", "rate_limit", "--jq", '.resources.core | "\\(.remaining) \\(.reset)"'],
                            stdout=subprocess.PIPE, text=True)
     left, reset = (asked.stdout.split() + ["", ""])[:2]

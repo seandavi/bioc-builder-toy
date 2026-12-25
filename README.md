@@ -134,9 +134,9 @@ package was built again and an inherited binary is from the earlier one, `summar
 start a new one.
 
 `summary` asks GitHub's API for the run's jobs and artifacts and for each job's log: about 10 requests. All
-runs of this repository share one hourly limit (1,000 requests, or 15,000 in an Enterprise organization), so
-the artifacts are downloaded with `actions/download-artifact`, which does not count. When the limit is
-reached, `summary` waits for up to 2 hours and then goes on, so the build is late and not lost.
+runs of this repository share one hourly limit. GitHub documents 1,000 requests, or 15,000 in an Enterprise
+organization; on 2026-12-25 its answers said 5,000 here, and counted the logs apart from the rest. So the
+artifacts are downloaded with `actions/download-artifact`, which does not count. When the limit is reached, `summary` waits for up to 2 hours and then goes on, so the build is late and not lost.
 
 Only a source job that failed makes a `failed:source` record. When an artifact cannot be downloaded,
 or is not what its job should have made, `summary` fails and there is no record.

@@ -136,8 +136,8 @@ jobs:
     # If anything a package job left behind does not fit, this fails and there is no record.
     # Then the jobs' logs and check output, as artifact `outputs`. Those steps may fail or hang and the
     # job still succeeds: every step has a limit, and together they are below the job's.
-    # All runs of this repository share GITHUB_TOKEN's hourly API limit (1,000 requests, 15,000 in an
-    # Enterprise organization). So artifacts are downloaded without the API, and record.py waits when the
+    # All runs of this repository share GITHUB_TOKEN's hourly API limit (README, "The
+    # record and the push"). So artifacts are downloaded without the API, and record.py waits when the
     # limit is reached: up to two hours, which is what the long time limits are for.
     needs: [resolve, build, docker]
     if: always()
