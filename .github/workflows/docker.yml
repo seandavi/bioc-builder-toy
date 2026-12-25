@@ -11,6 +11,10 @@ on:
         description: bioconductor/bioconductor_docker tag (devel, RELEASE_3_24, ...)
         type: string
         default: devel
+      candidates:
+        description: Repository of the registry that dependency sources come from first, if any
+        type: string
+        default: ''
       universe:
         description: r-universe the dependency sources come from (bioc is devel, bioc-release is release)
         type: string
@@ -94,6 +98,7 @@ jobs:
         # version either way. r-universe's src/contrib serves sources to any client.
         # ponytail: every run recompiles all deps; a binary repo of this repo's own builds would fix that.
         env:
+          CANDIDATES: ${{ inputs.candidates }}
           BIOCMANAGER_SITE_REPOSITORY: https://${{ inputs.universe }}.r-universe.dev
         run: |
           echo "rversion=$(Rscript -e 'cat(format(getRversion()))')" >> "$GITHUB_OUTPUT"
@@ -105,7 +110,9 @@ jobs:
           fields <- intersect(c("Depends", "Imports", "LinkingTo"), colnames(d))
           deps <- trimws(sub("\\(.*", "", unlist(strsplit(d[, fields], ","))))
           deps <- setdiff(deps[nzchar(deps)], c("R", rownames(installed.packages())))
-          if (length(deps)) BiocManager::install(deps, update = FALSE, ask = FALSE)
+          # The candidates' sources, as BiocManager would take a second site repository, before the others.
+          repos <- c(candidates = Sys.getenv("CANDIDATES"), BiocManager::repositories())
+          if (length(deps)) install.packages(deps, repos = repos[nzchar(repos)])
           EOF
 
       - name: Build binary

@@ -3,7 +3,8 @@
 export type Stream = "devel" | "release";
 export const STREAMS: Stream[] = ["devel", "release"];
 export type Mode = "dry-run" | "live";
-export type Reason = "commit" | "epoch" | "manual";
+/** dependency: the same commit again, because something it depends on has a new version since it failed. */
+export type Reason = "commit" | "epoch" | "manual" | "dependency";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;

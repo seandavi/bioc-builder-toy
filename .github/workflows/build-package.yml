@@ -56,6 +56,8 @@ jobs:
       ostype: ${{ steps.r.outputs.ostype }}
       compiled: ${{ steps.r.outputs.compiled }}
       universe: ${{ steps.r.outputs.universe }}
+      candidates: ${{ steps.r.outputs.candidates }}
+      dependencies: ${{ steps.r.outputs.dependencies }}
       r: ${{ steps.r.outputs.r }}
       r_line: ${{ steps.r.outputs.r_line }}
       image: ${{ steps.r.outputs.image }}
@@ -107,7 +109,9 @@ jobs:
       subdir: ${{ inputs.subdir }}
       skip: ${{ inputs.skip }}
       memory: ${{ inputs.memory }}
-      universe: ${{ needs.resolve.outputs.universe }}  # dependencies come from <universe>.r-universe.dev
+      # Bioconductor dependencies come from the registry's candidates, then from <universe>.r-universe.dev
+      candidates: ${{ needs.resolve.outputs.candidates }}
+      universe: ${{ needs.resolve.outputs.universe }}
 
   docker:
     # ponytail: waits for every rubuild platform, since a caller can't need one job of a
@@ -123,6 +127,7 @@ jobs:
       artifact: ${{ needs.build.outputs.artifact }}
       sha256: ${{ needs.build.outputs.sha256 }}
       memory: ${{ inputs.memory }}
+      candidates: ${{ needs.resolve.outputs.candidates }}
       universe: ${{ needs.resolve.outputs.universe }}
 
   summary:

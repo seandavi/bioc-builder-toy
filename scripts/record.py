@@ -212,6 +212,8 @@ def record(ctx, attempts, artifacts, files, fetch):
                    # whether the commit was its branch's head when the run started
                    "branch_head": {"true": True, "false": False}.get(run.get("branch_head"))},
         "bioc_branch": run.get("branch") or None, "universe": run.get("universe") or None,
+        # where dependencies were looked for first, and what the package says it needs
+        "candidates": run.get("candidates") or None, "dependencies": json.loads(run.get("dependencies") or "[]"),
         "skip": ctx["skip"],  # as asked for; the registry publishes only builds that skipped nothing
         "tarball": tarball, "jobs": out_jobs, "binaries": binaries,
     }

@@ -9,6 +9,7 @@ package's name and version from that commit's DESCRIPTION, and what its Biocondu
 record take these from here, never from a job that ran package code. DESCRIPTION is read as text out
 of git; nothing is checked out or run. Every value is validated, so it is safe in a file name.
 """
+import json
 import os
 import re
 import subprocess
@@ -16,18 +17,21 @@ import sys
 import tempfile
 
 # One R version per Bioconductor branch. A branch that is not here is not built: a new release needs
-# its R version and images chosen by hand. Digests: README, "Versions".
+# its R version and images chosen by hand. `bioc`, its Bioconductor version, moves with a release: until it does,
+# devel's builds would use the release's candidates. Digests: README, "Versions".
 BASE = "ghcr.io/r-universe-org/base-image@sha256:"
 BRANCHES = {
     "devel": {
-        "r": "devel", "r_line": "4.7", "universe": "bioc", "distro": "resolute",
+        "bioc": "3.25", "r": "devel", "r_line": "4.7", "universe": "bioc", "distro": "resolute",
         "image": BASE + "0b63a8b894f552bde6c0628f8fbdf5065c45a2a1912a303cb9faad4269f492c6",  # R 4.7.0 devel
     },
     "RELEASE_3_24": {
-        "r": "release", "r_line": "4.6", "universe": "bioc-release", "distro": "resolute",
+        "bioc": "3.24", "r": "release", "r_line": "4.6", "universe": "bioc-release", "distro": "resolute",
         "image": BASE + "82430edf74f8a9bc1b4fe3041c22c5fcd5351ffa4c2ad1665c473205b3df3302",  # R 4.6.2
     },
 }
+
+CANDIDATES = "https://registry.bioconductor.org/candidates/"  # README, "Dependencies"
 
 SHA = re.compile(r"[0-9a-f]{40}")
 # https, no user or password, and a last part that can be a directory name
@@ -110,6 +114,12 @@ def fields(description):
     return out
 
 
+def dependencies(d):
+    names = (re.split(r"[\s(]", x.strip(), maxsplit=1)[0]
+             for k in ("Depends", "Imports", "LinkingTo", "Suggests") for x in d.get(k, "").split(","))
+    return sorted({n for n in names if PACKAGE.fullmatch(n)})
+
+
 def package(url, sha, subdir):
     """What the commit says about itself."""
     with tempfile.TemporaryDirectory() as repo:
@@ -127,6 +137,8 @@ def package(url, sha, subdir):
     name = valid("Package", PACKAGE, d.get("Package", ""))
     version = valid("Version", VERSION, d.get("Version", ""))
     return {"package": name, "version": version, "sourcepkg": f"{name}_{version}.tar.gz",
+            # names alone, and only valid ones: the record's, for the registry to know what a failed build waits for
+            "dependencies": json.dumps(dependencies(d)),
             "ostype": valid("OS_type", OS_TYPE, d.get("OS_type", "")), "compiled": "yes" if compiled else ""}
 
 
@@ -139,7 +151,9 @@ def resolve(url, ref, branch="", subdir="", universe=""):
     valid("commit", SHA, sha)
     chosen = BRANCHES[branch]
     return {"sha": sha, "branch": branch, "branch_head": "true" if is_head else "false", **chosen,
-            "universe": universe or chosen["universe"], **package(url, sha, subdir)}
+            "universe": universe or chosen["universe"],
+            # a run told to use another universe uses that alone
+            "candidates": "" if universe else CANDIDATES + chosen["bioc"], **package(url, sha, subdir)}
 
 
 if __name__ == "__main__":

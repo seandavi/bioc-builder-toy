@@ -53,14 +53,21 @@ The docker binaries are what Bioconductor's container-binaries repository serves
 
 | Branch | R | Linux image | Dependencies from |
 |---|---|---|---|
-| `RELEASE_3_24` | release (4.6) | `base-image`, release | `bioc-release.r-universe.dev` |
-| `devel` | devel (4.7) | `base-image`, devel | `bioc.r-universe.dev` |
+| `RELEASE_3_24` | release (4.6) | `base-image`, release | the registry's candidates for 3.24, then `bioc-release.r-universe.dev` |
+| `devel` | devel (4.7) | `base-image`, devel | the registry's candidates for 3.25, then `bioc.r-universe.dev` |
 
 This table is `BRANCHES` in `scripts/resolve.py`. Any other branch, or a sha without the input
 `branch`, fails in `resolve`: a new release needs its R version and images chosen by hand. So does a
 sha that is not on that branch in the given repository. The record's `source.branch_head` says whether
 the commit was the branch's head when the run started. A run in which a job used another R line than
 the table's has no record.
+
+The [candidates](https://github.com/seandavi/bioc-infrastructure/blob/main/packages/registry-next/README.md#candidates) are the newest
+version of each package from any trusted builder, this one included, whether its checks passed or not. So a package can be built against a version that
+r-universe does not have yet. r-universe is the fallback: for packages the candidates lack, and when the registry does not answer.
+CRAN packages come from where r-universe takes them. Windows on ARM installs binaries from r-universe alone and
+compiles what the candidates have newer. The record's `candidates` names the repository, and each job's log says where every package came from.
+**After a Bioconductor release, change `bioc` in `BRANCHES`**: until then devel builds would use the release's candidates.
 
 There is no macOS job for devel: neither CRAN nor r-universe has package binaries for R-devel on
 macOS.
@@ -78,7 +85,7 @@ macOS.
 
 What can still differ between two runs of the same commit:
 
-- the dependencies, from r-universe, CRAN and Bioconductor, BiocCheck among them, and `pak`, which the
+- the dependencies, from the registry's candidates, r-universe, CRAN and Bioconductor, BiocCheck among them, and `pak`, which the
   source job uses to look up system packages;
 - the system packages `apt-get` installs;
 - R-devel on Windows: the current daily build;

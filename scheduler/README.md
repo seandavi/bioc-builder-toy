@@ -22,7 +22,11 @@ builds nothing.
   dry run count as acted on, so going live does not start a backlog.
   - There is one automatic build per package, branch, commit and epoch, ever. The primary key of the
     table `build_keys` enforces it, also when a branch goes back to an earlier commit. Nothing is
-    retried: after any failure, only a build asked for by hand repeats one.
+    retried on a timer: after a failure, only a build asked for by hand repeats one, or this:
+  - **A failed build is started again when a direct dependency has a new version** since it began. Every 5 minutes the
+    scheduler reads the registry's [list of these](https://registry.bioconductor.org/api/v1/rebuilds/devel). It starts one only if that was
+    the package's last build, it was judged *failed*, and the commit is still the branch's head: once
+    after each failed run, and 5 times per commit at most. A package that did not fail is not rebuilt for its dependencies.
   - What is queued is dropped when the head, the epoch, the release branch, the manifest or the skip list changes.
     A manual build that has not started follows the branch to the newer commit.
 - **Dispatches** `build-package.yml` on `main`, only in live mode, for every

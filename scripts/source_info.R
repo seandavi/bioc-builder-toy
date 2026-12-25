@@ -5,6 +5,10 @@
 # out of a tarball's DESCRIPTION. System packages go in the stub's Config/pak/sysreqs, where that
 # action looks for them; r-universe writes that field into the package itself.
 args <- commandArgs(TRUE)
+here <- dirname(sub("^--file=", "", grep("^--file=", commandArgs(), value = TRUE)))
+candidates <- normalizePath(file.path(here, "../.github/actions/candidates.R"))
+source(candidates)
+use_candidates()
 desc <- as.list(read.dcf(file.path(args[1], "DESCRIPTION"))[1, ])
 # SOURCEPKG is from resolve.py, which validated the name and version; R must read the same ones.
 stopifnot(identical(paste0(desc$Package, "_", desc$Version, ".tar.gz"), args[3]))
@@ -26,8 +30,8 @@ output("cargo", if (sysreq("cargo|rustc")) "true")
 # of its own because pak can hang. A failed lookup is not fatal: the image already has most system
 # packages, and the build log says what is missing.
 install.packages("pak", repos = "https://r-lib.github.io/p/pak/devel/source/linux-gnu/x86_64")
-lookup <- "writeLines(as.character(unlist(pak::pkg_sysreqs(commandArgs(TRUE), upgrade = FALSE)$packages$system_packages)))"
-sysreqs <- system2("Rscript", c("-e", shQuote(lookup), shQuote(paste0("local::", normalizePath(args[1])))),
+lookup <- "source(commandArgs(TRUE)[2]); use_candidates(); writeLines(as.character(unlist(pak::pkg_sysreqs(commandArgs(TRUE)[1], upgrade = FALSE)$packages$system_packages)))"
+sysreqs <- system2("Rscript", c("-e", shQuote(lookup), shQuote(paste0("local::", normalizePath(args[1]))), shQuote(candidates)),
                    stdout = TRUE, timeout = 180)
 if (length(attr(sysreqs, "status"))) {
   message("::warning::pak could not look up system requirements")

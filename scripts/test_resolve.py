@@ -1,4 +1,5 @@
 """python3 scripts/test_resolve.py: resolve.py and source_checkout.sh on a local git repository."""
+import json
 import os
 import re
 import subprocess
@@ -62,7 +63,9 @@ with tempfile.TemporaryDirectory() as tmp:
     git("update-ref", "-d", "refs/heads/RELEASE_3_24")
     refused("no branch RELEASE_3_24", repo, plain, "RELEASE_3_24")
     assert resolve.resolve(repo, "devel", subdir="sub", universe="mine")["package"] == "sub"
-    assert resolve.resolve(repo, "devel", universe="mine")["universe"] == "mine"
+    r = resolve.resolve(repo, "devel", universe="mine")
+    assert (r["universe"], r["candidates"]) == ("mine", ""), "another universe is used alone"
+    assert resolve.resolve(repo, "devel")["candidates"] == "https://registry.bioconductor.org/candidates/3.25"
 
     # a full sha is that commit, even when a branch has its name; and a longer ref does not stand in
     git("branch", plain, compiled)
@@ -81,6 +84,10 @@ with tempfile.TemporaryDirectory() as tmp:
     for subdir in ("../x", "a/../../x", "/etc", "-x", "a//b", "a\nb", "a b", "$(id)"):
         refused("subdir", repo, "devel", subdir=subdir)
     refused("universe", repo, "devel", universe="x.evil.example/")
+
+    # what it depends on: names alone, and nothing that is not one
+    sha = commit("Package: demo\nVersion: 1.0\nDepends: R (>= 4.6), S4Arrays(>= 1.15.6),\n  methods\nImports: a.b, $(id), x y\nSuggests: S4Arrays, knitr\nEnhances: other\n")
+    assert json.loads(resolve.resolve(repo, sha, "devel")["dependencies"]) == ["S4Arrays", "a.b", "knitr", "methods"]
 
     # a DESCRIPTION that would change an output, a file name or a command
     for bad in ("Package: a/../b\nVersion: 1.0\n", "Package: demo;id\nVersion: 1.0\n", "Package: demo\n sha=1\nVersion: 1.0\n",

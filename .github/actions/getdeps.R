@@ -1,3 +1,9 @@
+# Local change: the registry's candidates come first. Not yet on Windows on ARM: the candidates
+# have no binaries for it (R-devel looks for them in bin/windows/clang-aarch64).
+source(file.path(dirname(sub("^--file=", "", grep("^--file=", commandArgs(), value = TRUE))), "candidates.R"))
+arm_windows <- R.version$platform == "aarch64-w64-mingw32"
+if(!arm_windows) use_candidates()
+
 cat('::group::Show build environment\n')
 cat(Sys.which('gcc'), "\n")
 invisible(system("gcc --version"))
@@ -83,6 +89,11 @@ if(R.version$platform == "x86_64-w64-mingw32"){
 # Update pre-installed and outdated binary packages
 options(install.packages.check.source = NULL)
 options("install.packages.compile.from.source"="interactive")
+use_candidates() # Local change: from here on only source packages are installed
+if(arm_windows){
+  missingdeps <- setdiff(pkg_deps, row.names(installed.packages()))
+  if(length(missingdeps)) install.packages(missingdeps, type = 'source')
+}
 update.packages(oldPkgs = pkg_deps, type = 'source', ask = FALSE)
 
 # Delete temp files

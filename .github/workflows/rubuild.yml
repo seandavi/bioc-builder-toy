@@ -16,6 +16,10 @@ on:
         description: r-universe's base-image for that R version, pinned by digest
         type: string
         required: true
+      candidates:
+        description: Repository of the registry to take dependencies from first, if any
+        type: string
+        default: ''
       universe:
         description: Universe to take dependencies from
         type: string
@@ -81,6 +85,7 @@ permissions:
   contents: read
 
 env:
+  CANDIDATES: ${{ inputs.candidates }}
   UNIVERSE_NAME: ${{ inputs.universe }}
   MY_UNIVERSE: https://${{ inputs.universe }}.r-universe.dev
   NO_ADDITIONAL_REPOSITORIES: true
